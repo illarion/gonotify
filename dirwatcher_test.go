@@ -2,7 +2,6 @@ package gonotify
 
 import (
 	"context"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,13 +30,13 @@ func kernelWatchMask(dir string) (uint32, bool, error) {
 
 	ino := "ino:" + strconv.FormatUint(uint64(info.Sys().(*syscall.Stat_t).Ino), 16)
 
-	fds, err := ioutil.ReadDir("/proc/self/fdinfo")
+	fds, err := os.ReadDir("/proc/self/fdinfo")
 	if err != nil {
 		return 0, false, err
 	}
 
 	for _, fd := range fds {
-		data, err := ioutil.ReadFile(filepath.Join("/proc/self/fdinfo", fd.Name()))
+		data, err := os.ReadFile(filepath.Join("/proc/self/fdinfo", fd.Name()))
 		if err != nil {
 			// the descriptor can be closed between ReadDir and ReadFile
 			continue
@@ -123,11 +122,7 @@ func TestDirWatcherKernelMask(t *testing.T) {
 		fileMask := test.fileMask
 
 		t.Run(test.name, func(t *testing.T) {
-			dir, err := ioutil.TempDir("", "TestDirWatcherKernelMask")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer os.RemoveAll(dir)
+			dir := t.TempDir()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -171,11 +166,7 @@ func TestDirWatcherKernelMask(t *testing.T) {
 func TestDirWatcherRemovedSubfolder(t *testing.T) {
 	skipWithoutFdinfo(t)
 
-	dir, err := ioutil.TempDir("", "TestDirWatcherRemovedSubfolder")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -203,7 +194,7 @@ func TestDirWatcherRemovedSubfolder(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		err = ioutil.WriteFile(probe, []byte("x"), 0644)
+		err = os.WriteFile(probe, []byte("x"), 0644)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -250,14 +241,10 @@ func expectEvent(t *testing.T, c <-chan FileEvent, mask uint32, path string) {
 // NewDirWatcher must return an error when it cannot watch the root folder, and it must not
 // leave an inotify instance behind.
 func TestNewDirWatcherError(t *testing.T) {
-	dir, err := ioutil.TempDir("", "TestNewDirWatcherError")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	file := filepath.Join(dir, "file")
-	err = ioutil.WriteFile(file, []byte("x"), 0644)
+	err := os.WriteFile(file, []byte("x"), 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,14 +302,10 @@ func TestDirWatcherUnreadableSubfolder(t *testing.T) {
 		t.Skip("The superuser can read each folder")
 	}
 
-	dir, err := ioutil.TempDir("", "TestDirWatcherUnreadableSubfolder")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	// "a-closed" is before "b-open" in the listing of the root folder
-	err = os.Mkdir(filepath.Join(dir, "a-closed"), 0)
+	err := os.Mkdir(filepath.Join(dir, "a-closed"), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +325,7 @@ func TestDirWatcherUnreadableSubfolder(t *testing.T) {
 	}
 
 	file := filepath.Join(open, "f")
-	err = ioutil.WriteFile(file, []byte("x"), 0644)
+	err = os.WriteFile(file, []byte("x"), 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,11 +387,7 @@ func TestDirWatcherSubfolderWithoutSearchPermission(t *testing.T) {
 func TestDirWatcherSymbolicLinks(t *testing.T) {
 	skipWithoutFdinfo(t)
 
-	dir, err := ioutil.TempDir("", "TestDirWatcherSymbolicLinks")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	// root -> real, real/link -> other
 	real := filepath.Join(dir, "real")
@@ -416,13 +395,13 @@ func TestDirWatcherSymbolicLinks(t *testing.T) {
 	root := filepath.Join(dir, "root")
 
 	for _, folder := range []string{real, other} {
-		err = os.Mkdir(folder, os.ModePerm)
+		err := os.Mkdir(folder, os.ModePerm)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	err = os.Symlink(real, root)
+	err := os.Symlink(real, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +426,7 @@ func TestDirWatcherSymbolicLinks(t *testing.T) {
 		t.Error("Expected no watch on the target of the link inside the tree")
 	}
 
-	err = ioutil.WriteFile(filepath.Join(real, "f"), []byte("x"), 0644)
+	err = os.WriteFile(filepath.Join(real, "f"), []byte("x"), 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,14 +439,10 @@ func TestDirWatcherSymbolicLinks(t *testing.T) {
 // At start DirWatcher sends IN_CREATE for each file that exists in the tree, and it watches
 // each folder of the tree.
 func TestDirWatcherExistingTree(t *testing.T) {
-	dir, err := ioutil.TempDir("", "TestDirWatcherExistingTree")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	nested := filepath.Join(dir, "a", "b")
-	err = os.MkdirAll(nested, os.ModePerm)
+	err := os.MkdirAll(nested, os.ModePerm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +455,7 @@ func TestDirWatcherExistingTree(t *testing.T) {
 	}
 
 	for _, file := range existing {
-		err = ioutil.WriteFile(file, []byte("x"), 0644)
+		err = os.WriteFile(file, []byte("x"), 0644)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -499,7 +474,7 @@ func TestDirWatcherExistingTree(t *testing.T) {
 	}
 
 	created := filepath.Join(nested, "new")
-	err = ioutil.WriteFile(created, []byte("x"), 0644)
+	err = os.WriteFile(created, []byte("x"), 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,11 +489,7 @@ func TestDirWatcherExistingTree(t *testing.T) {
 func TestDirWatcherNestedNewFolders(t *testing.T) {
 	skipWithoutFdinfo(t)
 
-	dir, err := ioutil.TempDir("", "TestDirWatcherNestedNewFolders")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -549,14 +520,10 @@ func TestDirWatcherNestedNewFolders(t *testing.T) {
 // DirWatcher must watch a folder that is moved into the tree, with its subfolders, and it
 // sends IN_CREATE for the files that are in it.
 func TestDirWatcherFolderMovedIn(t *testing.T) {
-	dir, err := ioutil.TempDir("", "TestDirWatcherFolderMovedIn")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	root := filepath.Join(dir, "root")
-	err = os.Mkdir(root, os.ModePerm)
+	err := os.Mkdir(root, os.ModePerm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -595,13 +562,9 @@ func TestDirWatcherFolderMovedIn(t *testing.T) {
 
 // After a watched folder is renamed, the events for its files must have the new path.
 func TestDirWatcherFolderRenamed(t *testing.T) {
-	dir, err := ioutil.TempDir("", "TestDirWatcherFolderRenamed")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
-	err = os.MkdirAll(filepath.Join(dir, "old", "sub"), os.ModePerm)
+	err := os.MkdirAll(filepath.Join(dir, "old", "sub"), os.ModePerm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -642,14 +605,10 @@ func TestDirWatcherFolderMovedOut(t *testing.T) {
 	skipWithoutFdinfo(t)
 
 	// the two folders are on one file system, so the rename is a move
-	dir, err := ioutil.TempDir("", "TestDirWatcherFolderMovedOut")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	root := filepath.Join(dir, "root")
-	err = os.MkdirAll(filepath.Join(root, "a", "sub"), os.ModePerm)
+	err := os.MkdirAll(filepath.Join(root, "a", "sub"), os.ModePerm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -689,15 +648,11 @@ func TestDirWatcherFolderMovedOut(t *testing.T) {
 func TestDirWatcherFolderMovedOverFolder(t *testing.T) {
 	skipWithoutFdinfo(t)
 
-	dir, err := ioutil.TempDir("", "TestDirWatcherFolderMovedOverFolder")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	root := filepath.Join(dir, "root")
 	for _, folder := range []string{filepath.Join(root, "a"), filepath.Join(root, "b")} {
-		err = os.MkdirAll(folder, os.ModePerm)
+		err := os.MkdirAll(folder, os.ModePerm)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -738,13 +693,9 @@ func TestDirWatcherFolderMovedOverFolder(t *testing.T) {
 // one. The IN_MOVED_FROM event, which DirWatcher processes after that, must not remove the
 // watches of the moved folder.
 func TestDirWatcherFolderMovedToNewFolder(t *testing.T) {
-	dir, err := ioutil.TempDir("", "TestDirWatcherFolderMovedToNewFolder")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
-	err = os.MkdirAll(filepath.Join(dir, "p", "a", "sub"), os.ModePerm)
+	err := os.MkdirAll(filepath.Join(dir, "p", "a", "sub"), os.ModePerm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -783,12 +734,7 @@ func TestDirWatcherFolderMovedToNewFolder(t *testing.T) {
 func TestDirWatcher(t *testing.T) {
 	ctx := context.Background()
 
-	dir, err := ioutil.TempDir("", "TestDirWatcher")
-	if err != nil {
-		t.Error(err)
-	}
-	defer os.RemoveAll(dir)
-	defer os.Remove(dir)
+	dir := t.TempDir()
 
 	t.Run("ExistingFile", func(t *testing.T) {
 
@@ -960,11 +906,7 @@ func TestDirWatcher(t *testing.T) {
 	})
 
 	t.Run("QueueOverflow", func(t *testing.T) {
-		root, err := ioutil.TempDir("", "TestDirWatcherQueueOverflow")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer os.RemoveAll(root)
+		root := t.TempDir()
 
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -976,7 +918,7 @@ func TestDirWatcher(t *testing.T) {
 		}
 
 		file := filepath.Join(root, "overflow")
-		err = ioutil.WriteFile(file, []byte("x"), 0644)
+		err = os.WriteFile(file, []byte("x"), 0644)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -989,11 +931,7 @@ func TestDirWatcher(t *testing.T) {
 	})
 
 	t.Run("DoneAfterCancelWhenRootIsRemoved", func(t *testing.T) {
-		root, err := ioutil.TempDir("", "TestDirWatcherRootRemoved")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer os.RemoveAll(root)
+		root := t.TempDir()
 
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()

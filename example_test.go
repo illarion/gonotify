@@ -3,7 +3,6 @@ package gonotify_test
 import (
 	"context"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 
@@ -11,7 +10,7 @@ import (
 )
 
 func ExampleNewDirWatcher() {
-	dir, err := ioutil.TempDir("", "example")
+	dir, err := os.MkdirTemp("", "example")
 	if err != nil {
 		panic(err)
 	}
@@ -24,7 +23,7 @@ func ExampleNewDirWatcher() {
 		panic(err)
 	}
 
-	err = ioutil.WriteFile(filepath.Join(dir, "report.txt"), []byte("data"), 0644)
+	err = os.WriteFile(filepath.Join(dir, "report.txt"), []byte("data"), 0644)
 	if err != nil {
 		panic(err)
 	}

@@ -2,7 +2,6 @@ package gonotify
 
 import (
 	"context"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,12 +14,7 @@ func TestFileWatcher(t *testing.T) {
 
 	ctx := context.Background()
 
-	dir, err := ioutil.TempDir("", "TestFileWatcher")
-	if err != nil {
-		t.Error(err)
-	}
-	defer os.RemoveAll(dir)
-	defer os.Remove(dir)
+	dir := t.TempDir()
 
 	t.Run("Simple", func(t *testing.T) {
 
@@ -301,7 +295,7 @@ func TestFileWatcher(t *testing.T) {
 		defer cancel()
 
 		file := filepath.Join(dir, "overflow")
-		err := ioutil.WriteFile(file, []byte("x"), 0644)
+		err := os.WriteFile(file, []byte("x"), 0644)
 		if err != nil {
 			t.Fatal(err)
 		}

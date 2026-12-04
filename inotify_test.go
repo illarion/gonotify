@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -72,7 +71,7 @@ func BenchmarkWatch(b *testing.B) {
 
 // countInotifyFds returns the number of inotify descriptors that this process holds.
 func countInotifyFds(t *testing.T) int {
-	fds, err := ioutil.ReadDir("/proc/self/fd")
+	fds, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		t.Skip("/proc/self/fd is not available:", err)
 	}
@@ -149,7 +148,7 @@ func TestInotifyDoneAfterCancel(t *testing.T) {
 		}},
 		{name: "UnreadEvents", watch: true, then: func(i *Inotify, dir string, wd int) error {
 			for x := 0; x < 10; x++ {
-				err := ioutil.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d", x)), []byte("x"), 0644)
+				err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d", x)), []byte("x"), 0644)
 				if err != nil {
 					return err
 				}
@@ -165,11 +164,7 @@ func TestInotifyDoneAfterCancel(t *testing.T) {
 		state := state
 
 		t.Run(state.name, func(t *testing.T) {
-			dir, err := ioutil.TempDir("", "TestInotifyDoneAfterCancel")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer os.RemoveAll(dir)
+			dir := t.TempDir()
 
 			goroutines := runtime.NumGoroutine()
 
@@ -220,7 +215,7 @@ func TestInotifyDoneAfterCancel(t *testing.T) {
 // maxQueuedEvents returns the number of events that the queue of the kernel holds for one
 // inotify instance.
 func maxQueuedEvents(t *testing.T) int {
-	data, err := ioutil.ReadFile("/proc/sys/fs/inotify/max_queued_events")
+	data, err := os.ReadFile("/proc/sys/fs/inotify/max_queued_events")
 	if err != nil {
 		t.Skip("The limit of the inotify queue is not available:", err)
 	}
@@ -235,7 +230,7 @@ func maxQueuedEvents(t *testing.T) int {
 
 // writeFile creates the file path with one byte in it.
 func writeFile(t *testing.T, path string) {
-	err := ioutil.WriteFile(path, []byte("x"), 0644)
+	err := os.WriteFile(path, []byte("x"), 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,11 +392,7 @@ func TestInotifyEventAtEndOfBuffer(t *testing.T) {
 		t.Skipf("The inotify queue holds %d events, which do not fill the read buffer", limit)
 	}
 
-	dir, err := ioutil.TempDir("", "TestInotifyEventAtEndOfBuffer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -479,11 +470,7 @@ func TestInotifyEventAtEndOfBuffer(t *testing.T) {
 // When the queue of the kernel overflows, events are lost. Inotify must tell this to the user
 // with the IN_Q_OVERFLOW event, which belongs to no watch.
 func TestInotifyQueueOverflow(t *testing.T) {
-	dir, err := ioutil.TempDir("", "TestInotifyQueueOverflow")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -521,11 +508,7 @@ func TestInotifyQueueOverflow(t *testing.T) {
 func TestInotifyRmWatchTree(t *testing.T) {
 	skipWithoutFdinfo(t)
 
-	dir, err := ioutil.TempDir("", "TestInotifyRmWatchTree")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -580,11 +563,7 @@ func TestInotifyRmWatchTree(t *testing.T) {
 func TestInotifyAddWatchAfterRename(t *testing.T) {
 	skipWithoutFdinfo(t)
 
-	dir, err := ioutil.TempDir("", "TestInotifyAddWatchAfterRename")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -639,11 +618,7 @@ func TestInotifyAddWatchAfterRename(t *testing.T) {
 // renamed, and a new folder got its name. RmWd for the older watch must not remove the path
 // of the new watch.
 func TestInotifyRmWdKeepsPathOfNewWatch(t *testing.T) {
-	dir, err := ioutil.TempDir("", "TestInotifyRmWdKeepsPathOfNewWatch")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -697,12 +672,7 @@ func TestInotifyRmWdKeepsPathOfNewWatch(t *testing.T) {
 func TestInotify(t *testing.T) {
 	ctx := context.Background()
 
-	dir, err := ioutil.TempDir("", "TestInotify")
-	if err != nil {
-		t.Error(err)
-	}
-	defer os.RemoveAll(dir)
-	defer os.Remove(dir)
+	dir := t.TempDir()
 
 	t.Run("OpenFile", func(t *testing.T) {
 
@@ -1019,27 +989,21 @@ func TestInotify(t *testing.T) {
 	})
 }
 
-// newTestInotify returns an Inotify instance and an empty folder for one test. The returned
-// function stops the instance and removes the folder.
-func newTestInotify(t *testing.T) (*Inotify, string, func()) {
-	dir, err := ioutil.TempDir("", "TestInotify")
-	if err != nil {
-		t.Fatal(err)
-	}
+// newTestInotify returns an Inotify instance and an empty folder for one test. The context of
+// the instance is cancelled at the end of the test, or earlier by the returned function.
+func newTestInotify(t *testing.T) (*Inotify, string, context.CancelFunc) {
+	dir := t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := func() {
-		cancel()
-		os.RemoveAll(dir)
-	}
+	// cancel is called before the folder is removed: the last cleanup runs first
+	t.Cleanup(cancel)
 
 	i, err := NewInotify(ctx)
 	if err != nil {
-		done()
 		t.Fatal(err)
 	}
 
-	return i, dir, done
+	return i, dir, cancel
 }
 
 // childEvent returns the event that Inotify delivers for the entry name of the watched
@@ -1081,11 +1045,7 @@ func expectEvents(t *testing.T, i *Inotify, expected ...InotifyEvent) {
 // The kernel keeps the order of the events of one instance. So the probe event is the next
 // event only when no other event waits.
 func expectNoEvents(t *testing.T, i *Inotify) {
-	dir, err := ioutil.TempDir("", "TestInotifyProbe")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 
 	wd, err := i.AddWatch(dir, IN_CREATE)
 	if err != nil {
@@ -1123,8 +1083,7 @@ func rmByPath(i *Inotify, dir string, wd int) error {
 // The events that Inotify delivers for the usual operations: each field of each event.
 func TestInotifyEvents(t *testing.T) {
 	t.Run("FileInWatchedFolder", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		defer done()
+		i, dir, _ := newTestInotify(t)
 
 		wd, err := i.AddWatch(dir, IN_ALL_EVENTS)
 		if err != nil {
@@ -1139,7 +1098,7 @@ func TestInotifyEvents(t *testing.T) {
 		writeFile(t, file)
 		expectEvents(t, i, event(IN_CREATE), event(IN_OPEN), event(IN_MODIFY), event(IN_CLOSE_WRITE))
 
-		_, err = ioutil.ReadFile(file)
+		_, err = os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1159,8 +1118,7 @@ func TestInotifyEvents(t *testing.T) {
 	})
 
 	t.Run("SubfolderInWatchedFolder", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		defer done()
+		i, dir, _ := newTestInotify(t)
 
 		wd, err := i.AddWatch(dir, IN_CREATE|IN_DELETE)
 		if err != nil {
@@ -1184,8 +1142,7 @@ func TestInotifyEvents(t *testing.T) {
 
 	// IN_MOVED_FROM and IN_MOVED_TO of one rename have the same cookie, which is not 0.
 	t.Run("RenameBetweenWatchedFolders", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		defer done()
+		i, dir, _ := newTestInotify(t)
 
 		from := filepath.Join(dir, "from")
 		to := filepath.Join(dir, "to")
@@ -1229,8 +1186,7 @@ func TestInotifyEvents(t *testing.T) {
 
 	// A watch on a file: the events have no name, and Path is the path of the file.
 	t.Run("WatchedFile", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		defer done()
+		i, dir, _ := newTestInotify(t)
 
 		file := filepath.Join(dir, "f")
 		writeFile(t, file)
@@ -1270,8 +1226,7 @@ func TestInotifyEvents(t *testing.T) {
 
 	// With IN_ONESHOT the kernel removes the watch after the first event.
 	t.Run("OneShot", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		defer done()
+		i, dir, _ := newTestInotify(t)
 
 		wd, err := i.AddWatch(dir, IN_CREATE|IN_ONESHOT)
 		if err != nil {
@@ -1289,8 +1244,7 @@ func TestInotifyEvents(t *testing.T) {
 	// A second AddWatch for one path returns the same watch descriptor. It replaces the mask,
 	// or it adds to the mask with IN_MASK_ADD.
 	t.Run("SecondAddWatch", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		defer done()
+		i, dir, _ := newTestInotify(t)
 
 		wd, err := i.AddWatch(dir, IN_CREATE)
 		if err != nil {
@@ -1329,8 +1283,7 @@ func TestInotifyEvents(t *testing.T) {
 	})
 
 	t.Run("AddWatchForMissingPath", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		defer done()
+		i, dir, _ := newTestInotify(t)
 
 		_, err := i.AddWatch(filepath.Join(dir, "missing"), IN_ALL_EVENTS)
 		if !os.IsNotExist(err) {
@@ -1355,8 +1308,7 @@ func TestInotifyEvents(t *testing.T) {
 			t.Run(removal.name, func(t *testing.T) {
 				skipWithoutFdinfo(t)
 
-				i, dir, done := newTestInotify(t)
-				defer done()
+				i, dir, _ := newTestInotify(t)
 
 				wd, err := i.AddWatch(dir, IN_CREATE)
 				if err != nil {
@@ -1384,8 +1336,7 @@ func TestInotifyEvents(t *testing.T) {
 	})
 
 	t.Run("ReadDeadline", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		defer done()
+		i, dir, cancel := newTestInotify(t)
 
 		wd, err := i.AddWatch(dir, IN_CREATE)
 		if err != nil {
@@ -1421,7 +1372,7 @@ func TestInotifyEvents(t *testing.T) {
 			t.Errorf("Expected %v, but got %v", expected, events)
 		}
 
-		done()
+		cancel()
 
 		_, err = i.ReadDeadline(time.Now().Add(time.Second))
 		if err == nil {
@@ -1430,8 +1381,8 @@ func TestInotifyEvents(t *testing.T) {
 	})
 
 	t.Run("CallsAfterCancel", func(t *testing.T) {
-		i, dir, done := newTestInotify(t)
-		done()
+		i, dir, cancel := newTestInotify(t)
+		cancel()
 		waitDone(t, "Inotify", i.Done())
 
 		_, err := i.AddWatch(dir, IN_CREATE)
@@ -1525,11 +1476,10 @@ func TestReadError(t *testing.T) {
 			t.Run("Inotify", func(t *testing.T) {
 				limitReads(t, reads)
 
-				i, dir, done := newTestInotify(t)
-				defer done()
+				i, dir, cancel := newTestInotify(t)
 
 				// Read must not block the test when the error does not arrive
-				timer := time.AfterFunc(3*time.Second, done)
+				timer := time.AfterFunc(3*time.Second, cancel)
 				defer timer.Stop()
 
 				wd, err := i.AddWatch(dir, IN_CREATE)
@@ -1564,16 +1514,12 @@ func TestReadError(t *testing.T) {
 				}
 
 				// Inotify does not own its context: the caller releases the instance
-				done()
+				cancel()
 				waitDone(t, "Inotify", i.Done())
 			})
 
 			t.Run("DirWatcher", func(t *testing.T) {
-				dir, err := ioutil.TempDir("", "TestReadError")
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer os.RemoveAll(dir)
+				dir := t.TempDir()
 
 				limitReads(t, reads)
 
@@ -1597,11 +1543,7 @@ func TestReadError(t *testing.T) {
 			})
 
 			t.Run("FileWatcher", func(t *testing.T) {
-				dir, err := ioutil.TempDir("", "TestReadError")
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer os.RemoveAll(dir)
+				dir := t.TempDir()
 
 				limitReads(t, reads)
 
