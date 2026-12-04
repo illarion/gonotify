@@ -85,14 +85,31 @@ func waitKernelWatchMask(t *testing.T, dir string) uint32 {
 	}
 }
 
+// hasKernelWatch reports if this process has an inotify watch on the given directory.
+func hasKernelWatch(t *testing.T, dir string) bool {
+	_, found, err := kernelWatchMask(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return found
+}
+
+// waitNoKernelWatch waits until this process has no inotify watch on the given directory.
+func waitNoKernelWatch(t *testing.T, dir string) {
+	waitFor(t, "an inotify watch is still on "+dir, func() bool {
+		return !hasKernelWatch(t, dir)
+	})
+}
+
 // Issue #13: DirWatcher must register in the kernel only the events from fileMask and the events
-// it needs for itself (IN_CREATE, IN_MOVED_TO, IN_DELETE_SELF), instead of IN_ALL_EVENTS.
+// it needs for itself (IN_CREATE, IN_MOVE, IN_DELETE_SELF), instead of IN_ALL_EVENTS.
 func TestDirWatcherKernelMask(t *testing.T) {
 	skipWithoutFdinfo(t)
 
 	// bits of the kernel mask that depend on the mask passed to inotify_add_watch
 	const maskBits = IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK
-	const expected = IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF
+	const expected = IN_CLOSE_WRITE | IN_CREATE | IN_MOVE | IN_DELETE_SELF
 
 	tests := []struct {
 		name     string
@@ -380,8 +397,8 @@ func TestDirWatcherSymbolicLinks(t *testing.T) {
 	// the link inside the tree is a file that exists at start
 	expectEvent(t, dw.C, IN_CREATE, filepath.Join(root, "link"))
 
-	if _, found, err := kernelWatchMask(other); err != nil || found {
-		t.Errorf("Expected no watch on the target of the link inside the tree (found: %v, error: %v)", found, err)
+	if hasKernelWatch(t, other) {
+		t.Error("Expected no watch on the target of the link inside the tree")
 	}
 
 	err = ioutil.WriteFile(filepath.Join(real, "f"), []byte("x"), 0644)
@@ -567,6 +584,151 @@ func TestDirWatcherFolderRenamed(t *testing.T) {
 		writeFile(t, file)
 		expectEvent(t, dw.C, IN_CREATE, file)
 	}
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
+// When a watched folder is moved out of the tree, DirWatcher must remove the watches of the
+// folder and of its subfolders. If not, it sends events for files outside of the tree, with
+// the paths that the files had before the move.
+func TestDirWatcherFolderMovedOut(t *testing.T) {
+	skipWithoutFdinfo(t)
+
+	// the two folders are on one file system, so the rename is a move
+	dir, err := ioutil.TempDir("", "TestDirWatcherFolderMovedOut")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	root := filepath.Join(dir, "root")
+	err = os.MkdirAll(filepath.Join(root, "a", "sub"), os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CREATE, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	moved := filepath.Join(dir, "moved")
+	err = os.Rename(filepath.Join(root, "a"), moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitNoKernelWatch(t, moved)
+	waitNoKernelWatch(t, filepath.Join(moved, "sub"))
+
+	// the files in the moved folder are outside of the tree: no event for them
+	for _, file := range []string{filepath.Join(moved, "f1"), filepath.Join(moved, "sub", "f2")} {
+		writeFile(t, file)
+	}
+
+	probe := filepath.Join(root, "probe")
+	writeFile(t, probe)
+	expectEvent(t, dw.C, IN_CREATE, probe)
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
+// A folder can be moved over an empty watched folder. DirWatcher must watch the folder with
+// its new path, and it must remove that watch when the folder leaves the tree.
+func TestDirWatcherFolderMovedOverFolder(t *testing.T) {
+	skipWithoutFdinfo(t)
+
+	dir, err := ioutil.TempDir("", "TestDirWatcherFolderMovedOverFolder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	root := filepath.Join(dir, "root")
+	for _, folder := range []string{filepath.Join(root, "a"), filepath.Join(root, "b")} {
+		err = os.MkdirAll(folder, os.ModePerm)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(root, "a", "existing"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CREATE, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectEvent(t, dw.C, IN_CREATE, filepath.Join(root, "a", "existing"))
+
+	// os.Rename does not replace a folder. The system call replaces an empty one
+	err = syscall.Rename(filepath.Join(root, "a"), filepath.Join(root, "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// DirWatcher lists the folder after it added the watch with the new path
+	expectEvent(t, dw.C, IN_CREATE, filepath.Join(root, "b", "existing"))
+
+	outside := filepath.Join(dir, "outside")
+	err = os.Rename(filepath.Join(root, "b"), outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitNoKernelWatch(t, outside)
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
+// A folder is moved into a new folder before DirWatcher watches the new folder. The kernel
+// then sends no IN_MOVED_TO, and DirWatcher finds the moved folder when it lists the new
+// one. The IN_MOVED_FROM event, which DirWatcher processes after that, must not remove the
+// watches of the moved folder.
+func TestDirWatcherFolderMovedToNewFolder(t *testing.T) {
+	dir, err := ioutil.TempDir("", "TestDirWatcherFolderMovedToNewFolder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	err = os.MkdirAll(filepath.Join(dir, "p", "a", "sub"), os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CREATE, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Mkdir(filepath.Join(dir, "q"), os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Rename(filepath.Join(dir, "p", "a"), filepath.Join(dir, "q", "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// the event for this file arrives after DirWatcher processed the events above
+	probe := filepath.Join(dir, "probe")
+	writeFile(t, probe)
+	expectEvent(t, dw.C, IN_CREATE, probe)
+
+	file := filepath.Join(dir, "q", "a", "sub", "f")
+	writeFile(t, file)
+	expectEvent(t, dw.C, IN_CREATE, file)
 
 	cancel()
 	waitDone(t, "DirWatcher", dw.Done())

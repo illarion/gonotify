@@ -43,6 +43,7 @@ type rmWdRequest struct {
 
 type rmPathRequest struct {
 	pathName string
+	tree     bool // if true, each watch below pathName is removed too
 	result   chan error
 }
 
@@ -324,8 +325,11 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 				wd, err := syscall.InotifyAddWatch(fd, req.pathName, req.mask)
 				if err == nil {
 					// The kernel returns the same wd for a file or a folder that already has
-					// a watch. So after a rename, paths[wd] holds the new path, and watches
-					// has the new and the old path
+					// a watch, also after a rename. The wd then gets the new path, and the
+					// old path does not belong to a watch
+					if old, ok := paths[wd]; ok && watches[old] == wd {
+						delete(watches, old)
+					}
 					watches[req.pathName] = wd
 					paths[wd] = req.pathName
 				}
@@ -350,7 +354,11 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 					_, err = syscallf.InotifyRmWatch(fd, req.wd)
 				}
 
-				delete(watches, pathName)
+				// After a folder is moved over a watched folder, the path belongs to the wd of
+				// the folder that was moved
+				if watches[pathName] == req.wd {
+					delete(watches, pathName)
+				}
 				delete(paths, req.wd)
 
 				select {
@@ -358,6 +366,22 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 				case <-ctx.Done():
 				}
 			case req := <-inotify.rmByPathIn:
+				if req.tree {
+					// An error is not reported for these watches: the kernel removes the watch
+					// of a folder itself when the folder is removed
+					prefix := req.pathName + string(filepath.Separator)
+					for pathName, wd := range watches {
+						if !strings.HasPrefix(pathName, prefix) {
+							continue
+						}
+
+						syscallf.InotifyRmWatch(fd, wd)
+
+						delete(watches, pathName)
+						delete(paths, wd)
+					}
+				}
+
 				wd, ok := watches[req.pathName]
 				if !ok {
 					// Reply anyway, the sender waits for the result
@@ -452,9 +476,16 @@ func (i *Inotify) RmWd(wd int) error {
 
 // RmWatch removes watch by pathName
 func (i *Inotify) RmWatch(pathName string) error {
+	return i.rmWatch(pathName, false)
+}
+
+// rmWatch removes the watch by pathName. With tree, it also removes each watch below
+// pathName
+func (i *Inotify) rmWatch(pathName string, tree bool) error {
 
 	req := rmPathRequest{
 		pathName: pathName,
+		tree:     tree,
 		result:   make(chan error),
 	}
 

@@ -109,10 +109,10 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 	queue := make([]FileEvent, 0, 100)
 
 	// Ask the kernel only for the events from fileMask and for the events DirWatcher needs for
-	// itself: IN_CREATE and IN_MOVED_TO to find new subfolders, and IN_DELETE_SELF to drop the
-	// removed ones.
+	// itself: IN_CREATE and IN_MOVED_TO to find new subfolders, IN_MOVED_FROM and
+	// IN_DELETE_SELF to drop the ones that are moved away or removed.
 	// Bits of fileMask that are not events (like IN_ONESHOT) are not passed to the kernel.
-	watchMask := fileMask&IN_ALL_EVENTS | IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF
+	watchMask := fileMask&IN_ALL_EVENTS | IN_CREATE | IN_MOVE | IN_DELETE_SELF
 
 	err = watchTree(i, watchMask, root, func(path string) {
 		//fake event for existing files
@@ -172,10 +172,16 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 					continue
 				}
 
+				// A folder is moved out of a watched folder: remove the watches of its tree,
+				// because their paths are not valid now. When the folder stays in the tree,
+				// IN_MOVED_TO follows and the watches are added again with the new paths.
+				if event.Is(IN_MOVED_FROM | IN_ISDIR) {
+					i.rmWatch(event.Path, true)
+					continue
+				}
+
 				// A folder is created in a watched folder, or moved into it: watch its tree and
-				// send IN_CREATE for the files that are already in it. A rename of a watched
-				// folder arrives here too, as IN_MOVED_TO: the kernel returns the watches that
-				// the tree already has, and Inotify stores the new paths for them.
+				// send IN_CREATE for the files that are already in it.
 				if event.Is(IN_ISDIR) && event.IsAny(IN_CREATE, IN_MOVED_TO) {
 					// Each error is ignored. The folder can be removed again at any moment. At
 					// the limit of watches the folder gets no watch

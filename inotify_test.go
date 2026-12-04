@@ -518,6 +518,183 @@ func TestInotifyQueueOverflow(t *testing.T) {
 	t.Fatal("Timeout: no IN_Q_OVERFLOW event after the queue overflowed")
 }
 
+// rmWatch with tree removes the watch of a folder and the watches of the folders below it.
+func TestInotifyRmWatchTree(t *testing.T) {
+	skipWithoutFdinfo(t)
+
+	dir, err := ioutil.TempDir("", "TestInotifyRmWatchTree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	i, err := NewInotify(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// "ab" is not below "a", but its path starts with the path of "a"
+	removed := []string{filepath.Join(dir, "a"), filepath.Join(dir, "a", "b"), filepath.Join(dir, "a", "b", "c")}
+	kept := []string{dir, filepath.Join(dir, "ab")}
+
+	for _, folder := range append(append([]string{}, kept...), removed...) {
+		err = os.MkdirAll(folder, os.ModePerm)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = i.AddWatch(folder, IN_CREATE)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err = i.rmWatch(filepath.Join(dir, "a"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, folder := range removed {
+		if hasKernelWatch(t, folder) {
+			t.Errorf("The watch on %s is not removed in the kernel", folder)
+		}
+
+		err = i.RmWatch(folder)
+		if err == nil {
+			t.Errorf("Inotify still has the watch on %s", folder)
+		}
+	}
+
+	for _, folder := range kept {
+		if !hasKernelWatch(t, folder) {
+			t.Errorf("The watch on %s is removed", folder)
+		}
+	}
+}
+
+// After a watched folder is renamed, AddWatch with the new path returns the same watch
+// descriptor. The old path then does not belong to the watch: RmWatch with the old path must
+// not remove the watch.
+func TestInotifyAddWatchAfterRename(t *testing.T) {
+	skipWithoutFdinfo(t)
+
+	dir, err := ioutil.TempDir("", "TestInotifyAddWatchAfterRename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	i, err := NewInotify(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	folder := filepath.Join(dir, "folder")
+	err = os.Mkdir(folder, os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wd, err := i.AddWatch(folder, IN_CREATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	renamed := filepath.Join(dir, "renamed")
+	err = os.Rename(folder, renamed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := i.AddWatch(renamed, IN_CREATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if second != wd {
+		t.Fatalf("Expected the watch descriptor %d for the renamed folder, but got %d", wd, second)
+	}
+
+	err = i.RmWatch(folder)
+	if err == nil {
+		t.Error("Expected an error for the old path")
+	}
+
+	if !hasKernelWatch(t, renamed) {
+		t.Error("The watch is removed through the old path")
+	}
+
+	err = i.RmWatch(renamed)
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+// A path can get a new watch while an older watch still has this path: a watched folder was
+// renamed, and a new folder got its name. RmWd for the older watch must not remove the path
+// of the new watch.
+func TestInotifyRmWdKeepsPathOfNewWatch(t *testing.T) {
+	dir, err := ioutil.TempDir("", "TestInotifyRmWdKeepsPathOfNewWatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	i, err := NewInotify(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	folder := filepath.Join(dir, "folder")
+	err = os.Mkdir(folder, os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	renamedWd, err := i.AddWatch(folder, IN_CREATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Rename(folder, filepath.Join(dir, "renamed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Mkdir(folder, os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wd, err := i.AddWatch(folder, IN_CREATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if wd == renamedWd {
+		t.Fatalf("Expected a new watch descriptor for the new folder, but got %d again", wd)
+	}
+
+	err = i.RmWd(renamedWd)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = i.RmWatch(folder)
+	if err != nil {
+		t.Errorf("The path of the new watch is lost: %v", err)
+	}
+}
+
 func TestInotify(t *testing.T) {
 	ctx := context.Background()
 

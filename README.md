@@ -100,9 +100,10 @@ All three primitives deliver `IN_Q_OVERFLOW`. The kernel sends this event when t
 
 `DirWatcher` has these limits:
 
-* When the kernel refuses the watch for a new folder, for example at the limit of `/proc/sys/fs/inotify/max_user_watches`, `DirWatcher` reports no error. It delivers no events from that folder.
-* After a subfolder is renamed, an event for a file in that subfolder carries the old path when it occurs before `DirWatcher` has processed the rename.
+* When the kernel refuses a watch after the start, for example at the limit of `/proc/sys/fs/inotify/max_user_watches`, `DirWatcher` reports no error. It delivers no events from the folders that got no watch. This applies to a new folder, and to a folder that is moved or renamed.
+* After a subfolder is renamed, `DirWatcher` replaces the watches of that subfolder. An event for a file in that subfolder is lost or carries the old path when it occurs before `DirWatcher` has added the new watches. A folder that is moved again in this interval can stay without a watch.
 * `DirWatcher` does not follow a rename of the root folder. The events keep the path that `NewDirWatcher` received.
+* The kernel sends one event for each watch that `DirWatcher` removes. So the queue can overflow when a folder with more subfolders than `/proc/sys/fs/inotify/max_queued_events` is moved or renamed.
 
 ### Migration from v3 to v4
 
@@ -124,12 +125,14 @@ Replace `event.Name` with `event.Path` to keep the behavior of v3. The same appl
 
 #### Other changes
 
-* `DirWatcher` registers in the kernel only the events from `fileMask`, plus `IN_CREATE`, `IN_MOVED_TO` and `IN_DELETE_SELF`, which it needs for itself. v3 registered `IN_ALL_EVENTS` and dropped the unwanted events in the process, which cost CPU on a busy directory. The smaller mask does not change the events on `DirWatcher.C` ([#13](https://github.com/illarion/gonotify/issues/13)).
+* `DirWatcher` registers in the kernel only the events from `fileMask`, plus `IN_CREATE`, `IN_MOVE` and `IN_DELETE_SELF`, which it needs for itself. v3 registered `IN_ALL_EVENTS` and dropped the unwanted events in the process, which cost CPU on a busy directory. The smaller mask does not change the events on `DirWatcher.C` ([#13](https://github.com/illarion/gonotify/issues/13)).
 * `DirWatcher` continues to deliver events after a watched subfolder is removed. In v3 it stopped ([#14](https://github.com/illarion/gonotify/issues/14)).
 * `DirWatcher` watches each folder of a new subtree. v3 watched a nested folder only when its parent had a watch before the nested folder was created. So v3 sent no events for the files in the nested folders of a fast `mkdir -p a/b/c`, and none for the files in a folder that was moved into the tree.
 * After a subfolder is renamed inside the tree, `DirWatcher` sends the events for its files with the new path. v3 sent them with the old path. `DirWatcher` also sends an `IN_CREATE` event with the new path for each file that is in the folder.
+* `DirWatcher` removes its watches from a folder that is moved out of the tree. v3 kept them: it sent events for files outside of the tree, with the paths from before the move.
 * `NewDirWatcher` returns an error when the root folder is missing, is not a folder, or is not readable. v3 returned a `DirWatcher` that had no watch. A subfolder that is not readable is skipped, as in v3. A root that is a symbolic link to a folder is watched through the link; v3 added no watch for it.
 * `Inotify`, `DirWatcher` and `FileWatcher` deliver `IN_Q_OVERFLOW` when the kernel loses events. v3 dropped this event, so the loss was not visible.
+* `Inotify` keeps one path for each watch descriptor. When `AddWatch` returns a descriptor that already has another path, for example after a rename, `RmWatch` accepts only the new path. v3 accepted the two paths. `Inotify` does not follow a rename by itself: the events of a renamed file or folder keep the path that the last `AddWatch` for it received.
 * `Inotify.RmWd` and `Inotify.RmWatch` return an error for an unknown watch descriptor or path. In v3 they blocked until the context was cancelled ([#11](https://github.com/illarion/gonotify/pull/11)).
 
 ## License
