@@ -102,8 +102,8 @@ func TestInotify(t *testing.T) {
 
 		event := events[0]
 
-		if event.Name != "hz" {
-			t.Error("Expected Name hz but got", event.Name)
+		if event.EntryName != "hz" {
+			t.Error("Expected EntryName hz but got", event.EntryName)
 		}
 
 		if event.Path != filepath.Join(dir, "hz") {
@@ -149,8 +149,8 @@ func TestInotify(t *testing.T) {
 				t.Error("Expected IN_CLOSE_WRITE event, but got", event.Mask)
 			}
 
-			if event.Name != fileName {
-				t.Error("Expected event for file", fileName, "but got", event.Name)
+			if event.EntryName != fileName {
+				t.Error("Expected event for file", fileName, "but got", event.EntryName)
 			}
 
 			if event.Path != filepath.Join(dir, fileName) {
@@ -241,8 +241,8 @@ func TestInotify(t *testing.T) {
 
 		event := events[0]
 
-		if event.Name != "" {
-			t.Error("Expected empty Name for the watched folder itself, but got", event.Name)
+		if event.EntryName != "" {
+			t.Error("Expected empty EntryName for the watched folder itself, but got", event.EntryName)
 		}
 
 		if event.Path != subdir {

@@ -190,11 +190,11 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 				}
 
 				inotifyEvent := InotifyEvent{
-					Wd:     int(event.Wd),
-					Name:   name,
-					Path:   filepath.Join(watchName, name),
-					Mask:   event.Mask,
-					Cookie: event.Cookie,
+					Wd:        int(event.Wd),
+					EntryName: name,
+					Path:      filepath.Join(watchName, name),
+					Mask:      event.Mask,
+					Cookie:    event.Cookie,
 				}
 
 				// watch was removed explicitly or automatically

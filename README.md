@@ -8,7 +8,7 @@ Simple Golang inotify wrapper.
 
 * Low level
   * `Inotify` - wrapper around [inotify(7)](http://man7.org/linux/man-pages/man7/inotify.7.html)
-  * `InotifyEvent` - generated file/folder event. Contains `Name` (file name, as `event->name` in C), `Path` (full path), `Wd` - watch descriptor and `Mask` that describes the event.
+  * `InotifyEvent` - generated file/folder event. See [What an event contains](#what-an-event-contains).
 
 * Higher level
   * `FileWatcher` - higher level utility, helps to watch the list of files for changes, creation or removal
@@ -65,6 +65,60 @@ func main() {
   
 }
 ```
+
+### What an event contains
+
+`InotifyEvent` has these fields:
+
+| Field | Content |
+|---|---|
+| `Wd` | Watch descriptor, the value that `AddWatch` returned. |
+| `Path` | Full path of the file or directory: the path of the watch joined with `EntryName`. |
+| `EntryName` | Name of the file or directory inside the watched directory, as `event->name` in C. Empty when the event is for the watched file or directory itself. |
+| `Mask` | Bits that describe the event. `IN_ISDIR` is set when the subject of the event is a directory. |
+| `Cookie` | Usually 0. Linked events, like `IN_MOVED_FROM` and `IN_MOVED_TO`, have an equal cookie. |
+
+Example: `Inotify` has one watch, on the directory `/data/watched`, with `IN_ALL_EVENTS`. The values come from a run on Linux 7.0.
+
+| Operation | `EntryName` | `Path` | `Mask` |
+|---|---|---|---|
+| Create the file `/data/watched/f` | `f` | `/data/watched/f` | `IN_CREATE` |
+| Create the subfolder `/data/watched/sub` | `sub` | `/data/watched/sub` | `IN_CREATE\|IN_ISDIR` |
+| Remove the subfolder `/data/watched/sub` | `sub` | `/data/watched/sub` | `IN_DELETE\|IN_ISDIR` |
+| `chmod` of `/data/watched` itself | empty | `/data/watched` | `IN_ATTRIB\|IN_ISDIR` |
+| Remove `/data/watched` itself | empty | `/data/watched` | `IN_DELETE_SELF` |
+
+Use `Path` to open or compare the file, and `EntryName` when you need only the name.
+
+The three primitives do not deliver the same events:
+
+* `Inotify` delivers each event that the kernel sends for the masks passed to `AddWatch`, directory events included. Two events are not delivered. `Inotify` consumes `IN_IGNORED` and removes that watch from its list. This version does not deliver `IN_Q_OVERFLOW`.
+* `DirWatcher` delivers file events from the root folder and from all subfolders, for the events in `fileMask`. It drops the events that have `IN_ISDIR`, and it consumes `IN_DELETE_SELF`: it uses these events to add and remove its own watches. At start it sends an `IN_CREATE` event for each file that already exists. It does the same for the files in a new subfolder, so such a file can produce two `IN_CREATE` events. These generated events carry no watch descriptor (`Wd` is 0), and `fileMask` applies to them too.
+* `FileWatcher` watches the parent directory of each listed file with `mask`. It delivers only the events whose `Path` is equal to one of the listed paths.
+
+### Migration from v3 to v4
+
+Change the import path to `github.com/illarion/gonotify/v4`.
+
+#### Breaking change: `InotifyEvent.Name` is removed
+
+In v3, `InotifyEvent.Name` held the full path. In C, `event->name` holds only the file name, so the field name was confusing ([#12](https://github.com/illarion/gonotify/issues/12)). In v4 the full path is in `Path`, and the new field `EntryName` holds the name inside the watched directory. See [What an event contains](#what-an-event-contains).
+
+Code that reads `event.Name` does not compile with v4:
+
+```
+event.Name undefined (type InotifyEvent has no field or method Name)
+```
+
+Replace `event.Name` with `event.Path` to keep the behavior of v3. The same applies to `FileEvent`, which embeds `InotifyEvent`.
+
+`InotifyEvent.String()` and `InotifyEvent.GoString()` print `EntryName` and `Path` in place of `Name`.
+
+#### Other changes
+
+* `DirWatcher` registers in the kernel only the events from `fileMask`, plus `IN_CREATE` and `IN_DELETE_SELF`, which it needs for itself. v3 registered `IN_ALL_EVENTS` and dropped the unwanted events in the process, which cost CPU on a busy directory. The events on `DirWatcher.C` are the same as in v3 ([#13](https://github.com/illarion/gonotify/issues/13)).
+* `DirWatcher` continues to deliver events after a watched subfolder is removed. In v3 it stopped ([#14](https://github.com/illarion/gonotify/issues/14)).
+* `Inotify.RmWd` and `Inotify.RmWatch` return an error for an unknown watch descriptor or path. In v3 they blocked until the context was cancelled ([#11](https://github.com/illarion/gonotify/pull/11)).
 
 ## License
 MIT. See [LICENSE](LICENSE) file for more details.

@@ -46,9 +46,9 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 			//fake event for existing files
 			queue = append(queue, FileEvent{
 				InotifyEvent: InotifyEvent{
-					Name: f.Name(),
-					Path: path,
-					Mask: IN_CREATE,
+					EntryName: f.Name(),
+					Path:      path,
+					Mask:      IN_CREATE,
 				},
 			})
 
@@ -127,9 +127,9 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 								return nil
 							case events <- FileEvent{
 								InotifyEvent: InotifyEvent{
-									Name: f.Name(),
-									Path: path,
-									Mask: IN_CREATE,
+									EntryName: f.Name(),
+									Path:      path,
+									Mask:      IN_CREATE,
 								},
 							}: //noop
 							}

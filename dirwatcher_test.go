@@ -240,8 +240,8 @@ func TestDirWatcher(t *testing.T) {
 
 		e := <-dw.C
 
-		if e.Name != "f1" {
-			t.Error("Expected Name f1 but got", e.Name)
+		if e.EntryName != "f1" {
+			t.Error("Expected EntryName f1 but got", e.EntryName)
 		}
 
 		if e.Path != filepath.Join(dir, "f1") {
@@ -287,7 +287,7 @@ func TestDirWatcher(t *testing.T) {
 			t.Errorf("EOF event received: %v", e)
 		}
 
-		if e.Name != "f1" {
+		if e.EntryName != "f1" {
 			t.Errorf("Wrong event received: %v", e)
 		}
 
