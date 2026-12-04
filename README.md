@@ -92,9 +92,11 @@ Use `Path` to open or compare the file, and `EntryName` when you need only the n
 
 The three primitives do not deliver the same events:
 
-* `Inotify` delivers each event that the kernel sends for the masks passed to `AddWatch`, directory events included. Two events are not delivered. `Inotify` consumes `IN_IGNORED` and removes that watch from its list. This version does not deliver `IN_Q_OVERFLOW`.
+* `Inotify` delivers each event that the kernel sends for the masks passed to `AddWatch`, directory events included. One event is not delivered: `Inotify` consumes `IN_IGNORED` and removes that watch from its list.
 * `DirWatcher` delivers file events from the root folder and from all subfolders, for the events in `fileMask`. It drops the events that have `IN_ISDIR`, and it consumes `IN_DELETE_SELF`: it uses these events to add and remove its own watches. At start it sends an `IN_CREATE` event for each file that already exists. It does the same for the files in a new subfolder, so such a file can produce two `IN_CREATE` events. These generated events carry no watch descriptor (`Wd` is 0), and `fileMask` applies to them too.
 * `FileWatcher` watches the parent directory of each listed file with `mask`. It delivers only the events whose `Path` is equal to one of the listed paths.
+
+All three primitives deliver `IN_Q_OVERFLOW`. The kernel sends this event when the queue of the inotify instance is full, which means that events are lost. The event belongs to no watch: `Wd` is -1, and `Path` and `EntryName` are empty. `DirWatcher` and `FileWatcher` deliver it for each mask. After this event, read the state of the files again. `DirWatcher` can have no watch on a subfolder that was created during the loss; create a new `DirWatcher` to watch it.
 
 ### Migration from v3 to v4
 
@@ -118,6 +120,7 @@ Replace `event.Name` with `event.Path` to keep the behavior of v3. The same appl
 
 * `DirWatcher` registers in the kernel only the events from `fileMask`, plus `IN_CREATE` and `IN_DELETE_SELF`, which it needs for itself. v3 registered `IN_ALL_EVENTS` and dropped the unwanted events in the process, which cost CPU on a busy directory. The events on `DirWatcher.C` are the same as in v3 ([#13](https://github.com/illarion/gonotify/issues/13)).
 * `DirWatcher` continues to deliver events after a watched subfolder is removed. In v3 it stopped ([#14](https://github.com/illarion/gonotify/issues/14)).
+* `Inotify`, `DirWatcher` and `FileWatcher` deliver `IN_Q_OVERFLOW` when the kernel loses events. v3 dropped this event, so the loss was not visible.
 * `Inotify.RmWd` and `Inotify.RmWatch` return an error for an unknown watch descriptor or path. In v3 they blocked until the context was cancelled ([#11](https://github.com/illarion/gonotify/pull/11)).
 
 ## License

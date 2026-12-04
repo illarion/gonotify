@@ -213,6 +213,80 @@ func TestInotifyDoneAfterCancel(t *testing.T) {
 	}
 }
 
+// maxQueuedEvents returns the number of events that the queue of the kernel holds for one
+// inotify instance.
+func maxQueuedEvents(t *testing.T) int {
+	data, err := ioutil.ReadFile("/proc/sys/fs/inotify/max_queued_events")
+	if err != nil {
+		t.Skip("The limit of the inotify queue is not available:", err)
+	}
+
+	limit, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return limit
+}
+
+// openAndClose opens and closes path until a watch with IN_OPEN|IN_CLOSE_NOWRITE produced
+// count events. The two events differ: the kernel merges only equal events that follow
+// each other.
+func openAndClose(t *testing.T, path string, count int) {
+	for x := 0; x < count; x += 2 {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+}
+
+// overflowQueue overflows the queue of the kernel for an inotify instance that watches path
+// with IN_OPEN|IN_CLOSE_NOWRITE and that nobody reads.
+func overflowQueue(t *testing.T, path string) {
+	// Before the instance stops, it takes events out of the queue: at most one full read
+	// buffer of events without a name, and the events that its channels and the two
+	// goroutines of a watcher hold. The queue overflows for each number above that.
+	const maxBufferedEvents = readBufferSize/syscall.SizeofInotifyEvent + 3*maxEvents
+
+	openAndClose(t, path, maxQueuedEvents(t)+maxBufferedEvents)
+}
+
+// isOverflow returns true for the IN_Q_OVERFLOW event, and checks its fields.
+func isOverflow(t *testing.T, event InotifyEvent) bool {
+	if !event.Is(IN_Q_OVERFLOW) {
+		return false
+	}
+
+	expected := InotifyEvent{Wd: -1, Mask: IN_Q_OVERFLOW}
+	if event != expected {
+		t.Errorf("Expected %#v, but got %#v", expected, event)
+	}
+
+	return true
+}
+
+// waitOverflow reads the channel of a watcher until the IN_Q_OVERFLOW event arrives.
+func waitOverflow(t *testing.T, c <-chan FileEvent) {
+	timeout := time.After(10 * time.Second)
+
+	for {
+		select {
+		case event, ok := <-c:
+			if !ok || event.Eof {
+				t.Fatal("The watcher is closed, but no IN_Q_OVERFLOW event arrived")
+			}
+
+			if isOverflow(t, event.InotifyEvent) {
+				return
+			}
+		case <-timeout:
+			t.Fatal("Timeout: no IN_Q_OVERFLOW event after the queue overflowed")
+		}
+	}
+}
+
 // rawEvent returns the bytes of one inotify_event record, as the kernel writes it. The name is
 // padded with NUL bytes to nameLen bytes.
 func rawEvent(wd int32, mask uint32, cookie uint32, name string, nameLen int) []byte {
@@ -306,16 +380,7 @@ func TestInotifyEventAtEndOfBuffer(t *testing.T) {
 		stopEvents = 2 * maxEvents
 	)
 
-	data, err := ioutil.ReadFile("/proc/sys/fs/inotify/max_queued_events")
-	if err != nil {
-		t.Skip("The limit of the inotify queue is not available:", err)
-	}
-
-	limit, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	limit := maxQueuedEvents(t)
 	if limit < stopEvents+subfolders+fillEvents {
 		t.Skipf("The inotify queue holds %d events, which do not fill the read buffer", limit)
 	}
@@ -343,21 +408,10 @@ func TestInotifyEventAtEndOfBuffer(t *testing.T) {
 		return fmt.Sprintf("%0*d", syscall.NAME_MAX, x)
 	}
 
-	// IN_OPEN and IN_CLOSE_NOWRITE for the watched folder itself: two different events without
-	// a name. The kernel merges only equal events that follow each other.
-	openAndClose := func(count int) {
-		for x := 0; x < count; x += 2 {
-			f, err := os.Open(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.Close()
-		}
-	}
-
 	// Nobody calls Read, so the reader goroutine stops when the channel of events is full.
 	// From that moment the events stay in the queue of the kernel.
-	openAndClose(stopEvents)
+	// The events for the watched folder itself have no name.
+	openAndClose(t, dir, stopEvents)
 	waitFor(t, "the channel of events is not full", func() bool {
 		return len(i.eventsOut) == cap(i.eventsOut)
 	})
@@ -370,7 +424,7 @@ func TestInotifyEventAtEndOfBuffer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	openAndClose(fillEvents)
+	openAndClose(t, dir, fillEvents)
 
 	// The next read of the reader goroutine fills the whole buffer. The event for the last
 	// subfolder arrives only after the reader decoded that buffer to its end: the test creates
@@ -408,6 +462,47 @@ func TestInotifyEventAtEndOfBuffer(t *testing.T) {
 			}
 		}
 	}
+}
+
+// When the queue of the kernel overflows, events are lost. Inotify must tell this to the user
+// with the IN_Q_OVERFLOW event, which belongs to no watch.
+func TestInotifyQueueOverflow(t *testing.T) {
+	dir, err := ioutil.TempDir("", "TestInotifyQueueOverflow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	i, err := NewInotify(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = i.AddWatch(dir, IN_OPEN|IN_CLOSE_NOWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	overflowQueue(t, dir)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		events, err := i.ReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, event := range events {
+			if isOverflow(t, event) {
+				return
+			}
+		}
+	}
+
+	t.Fatal("Timeout: no IN_Q_OVERFLOW event after the queue overflowed")
 }
 
 func TestInotify(t *testing.T) {

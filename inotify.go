@@ -217,7 +217,9 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 
 				}
 
-				if watchName == "" {
+				// Events of a watch that is already removed are dropped. IN_Q_OVERFLOW is not:
+				// it belongs to no watch (wd is -1, the path is empty) and tells that events are lost
+				if watchName == "" && event.Mask&IN_Q_OVERFLOW == 0 {
 					continue
 				}
 

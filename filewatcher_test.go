@@ -158,6 +158,28 @@ func TestFileWatcher(t *testing.T) {
 
 	})
 
+	t.Run("QueueOverflow", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		file := filepath.Join(dir, "overflow")
+		err := ioutil.WriteFile(file, []byte("x"), 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fw, err := NewFileWatcher(ctx, IN_OPEN|IN_CLOSE_NOWRITE, file)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		overflowQueue(t, file)
+		waitOverflow(t, fw.C)
+
+		cancel()
+		waitDone(t, "FileWatcher", fw.Done())
+	})
+
 	t.Run("DoneAfterCancelWithoutFiles", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()

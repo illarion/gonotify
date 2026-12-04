@@ -390,6 +390,35 @@ func TestDirWatcher(t *testing.T) {
 		}
 	})
 
+	t.Run("QueueOverflow", func(t *testing.T) {
+		root, err := ioutil.TempDir("", "TestDirWatcherQueueOverflow")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(root)
+
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		// IN_Q_OVERFLOW is not in fileMask: DirWatcher delivers it for each fileMask
+		dw, err := NewDirWatcher(ctx, IN_OPEN|IN_CLOSE_NOWRITE, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		file := filepath.Join(root, "overflow")
+		err = ioutil.WriteFile(file, []byte("x"), 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		overflowQueue(t, file)
+		waitOverflow(t, dw.C)
+
+		cancel()
+		waitDone(t, "DirWatcher", dw.Done())
+	})
+
 	t.Run("DoneAfterCancelWhenRootIsRemoved", func(t *testing.T) {
 		root, err := ioutil.TempDir("", "TestDirWatcherRootRemoved")
 		if err != nil {

@@ -87,7 +87,8 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 					return
 				}
 
-				if !expectedPaths[event.Path] {
+				// IN_Q_OVERFLOW has no path. It tells that events are lost, also for the listed files
+				if !expectedPaths[event.Path] && !event.Is(IN_Q_OVERFLOW) {
 					continue
 				}
 

@@ -196,8 +196,9 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 					return
 				}
 
-				// Skip events not conforming with provided mask
-				if event.Mask&fileMask == 0 {
+				// Skip events not conforming with provided mask. IN_Q_OVERFLOW always passes:
+				// it tells that events are lost
+				if event.Mask&(fileMask|IN_Q_OVERFLOW) == 0 {
 					continue
 				}
 
