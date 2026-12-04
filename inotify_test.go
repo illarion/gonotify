@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -209,6 +210,203 @@ func TestInotifyDoneAfterCancel(t *testing.T) {
 				return runtime.NumGoroutine() <= goroutines
 			})
 		})
+	}
+}
+
+// rawEvent returns the bytes of one inotify_event record, as the kernel writes it. The name is
+// padded with NUL bytes to nameLen bytes.
+func rawEvent(wd int32, mask uint32, cookie uint32, name string, nameLen int) []byte {
+	header := inotifyEventHeader{Wd: wd, Mask: mask, Cookie: cookie, Len: uint32(nameLen)}
+
+	record := make([]byte, syscall.SizeofInotifyEvent+nameLen)
+	copy(record, header.bytes())
+	copy(record[syscall.SizeofInotifyEvent:], name)
+
+	return record
+}
+
+type parseEventTest struct {
+	name   string
+	buf    []byte
+	ok     bool
+	header inotifyEventHeader
+	entry  string
+	size   int
+}
+
+// parseEventTests returns the inputs of TestParseEvent. They are also the seeds of FuzzParseEvent.
+func parseEventTests() []parseEventTest {
+	named := rawEvent(3, IN_CREATE, 0, "file", 16)
+	nameless := rawEvent(7, IN_DELETE_SELF, 0, "", 0)
+	moved := rawEvent(1, IN_MOVED_TO, 42, "exactly-16-bytes", 16)
+
+	// the name length is 0xffffffff: on a 32-bit platform the size of the record overflows int
+	overflow := rawEvent(1, IN_CREATE, 0, "", 0)
+	copy(overflow[12:], []byte{0xff, 0xff, 0xff, 0xff})
+
+	return []parseEventTest{
+		{name: "Empty", buf: []byte{}},
+		{name: "PartOfHeader", buf: nameless[:syscall.SizeofInotifyEvent-1]},
+		{name: "NoName", buf: nameless, ok: true,
+			header: inotifyEventHeader{Wd: 7, Mask: IN_DELETE_SELF}, size: 16},
+		{name: "PaddedName", buf: named, ok: true,
+			header: inotifyEventHeader{Wd: 3, Mask: IN_CREATE, Len: 16}, entry: "file", size: 32},
+		{name: "NameWithoutPadding", buf: moved, ok: true,
+			header: inotifyEventHeader{Wd: 1, Mask: IN_MOVED_TO, Cookie: 42, Len: 16}, entry: "exactly-16-bytes", size: 32},
+		{name: "OnlyFirstRecordIsParsed", buf: append(append([]byte{}, named...), nameless...), ok: true,
+			header: inotifyEventHeader{Wd: 3, Mask: IN_CREATE, Len: 16}, entry: "file", size: 32},
+		{name: "PartOfName", buf: named[:len(named)-1]},
+		{name: "HeaderWithoutName", buf: named[:syscall.SizeofInotifyEvent]},
+		{name: "NameLengthOverflow", buf: overflow},
+	}
+}
+
+func TestParseEvent(t *testing.T) {
+	for _, test := range parseEventTests() {
+		t.Run(test.name, func(t *testing.T) {
+			// a buffer of the exact length: a read past its end is an error for the race detector
+			buf := make([]byte, len(test.buf))
+			copy(buf, test.buf)
+
+			header, entry, size, ok := parseEvent(buf)
+			if ok != test.ok {
+				t.Fatalf("Expected ok=%v, but got %v", test.ok, ok)
+			}
+
+			if !ok {
+				return
+			}
+
+			if header != test.header {
+				t.Errorf("Expected header %+v, but got %+v", test.header, header)
+			}
+
+			if entry != test.entry {
+				t.Errorf("Expected name %q, but got %q", test.entry, entry)
+			}
+
+			if size != test.size {
+				t.Errorf("Expected size %d, but got %d", test.size, size)
+			}
+		})
+	}
+}
+
+// An event without a name takes 16 bytes. When it is the last event of a full read buffer, the
+// decoder must not touch memory after the buffer. With the race detector such an access stops
+// the program: "checkptr: converted pointer straddles multiple allocations".
+func TestInotifyEventAtEndOfBuffer(t *testing.T) {
+	const (
+		// Events with a name of NAME_MAX characters. Only events without a name do not fill
+		// the buffer: the default queue of the kernel holds 16384 events, the buffer 17408.
+		subfolders = 850
+		// events without a name that fill the rest of the buffer
+		fillEvents = (maxEvents - subfolders) * (readBufferSize / maxEvents) / syscall.SizeofInotifyEvent
+		// events without a name that stop the reader goroutine: more than its channel holds
+		stopEvents = 2 * maxEvents
+	)
+
+	data, err := ioutil.ReadFile("/proc/sys/fs/inotify/max_queued_events")
+	if err != nil {
+		t.Skip("The limit of the inotify queue is not available:", err)
+	}
+
+	limit, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if limit < stopEvents+subfolders+fillEvents {
+		t.Skipf("The inotify queue holds %d events, which do not fill the read buffer", limit)
+	}
+
+	dir, err := ioutil.TempDir("", "TestInotifyEventAtEndOfBuffer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	i, err := NewInotify(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = i.AddWatch(dir, IN_CREATE|IN_OPEN|IN_CLOSE_NOWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subfolder := func(x int) string {
+		return fmt.Sprintf("%0*d", syscall.NAME_MAX, x)
+	}
+
+	// IN_OPEN and IN_CLOSE_NOWRITE for the watched folder itself: two different events without
+	// a name. The kernel merges only equal events that follow each other.
+	openAndClose := func(count int) {
+		for x := 0; x < count; x += 2 {
+			f, err := os.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.Close()
+		}
+	}
+
+	// Nobody calls Read, so the reader goroutine stops when the channel of events is full.
+	// From that moment the events stay in the queue of the kernel.
+	openAndClose(stopEvents)
+	waitFor(t, "the channel of events is not full", func() bool {
+		return len(i.eventsOut) == cap(i.eventsOut)
+	})
+	// the reader can be between two reads at this moment; let it stop on the full channel
+	time.Sleep(50 * time.Millisecond)
+
+	for x := 0; x < subfolders; x++ {
+		err = os.Mkdir(filepath.Join(dir, subfolder(x)), os.ModePerm)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	openAndClose(fillEvents)
+
+	// The next read of the reader goroutine fills the whole buffer. The event for the last
+	// subfolder arrives only after the reader decoded that buffer to its end: the test creates
+	// this subfolder when the read made room in the queue of the kernel.
+	created := 0
+	deadline := time.Now().Add(10 * time.Second)
+	for created < subfolders+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("Timeout: received %d of %d IN_CREATE events", created, subfolders+1)
+		}
+
+		// ReadDeadline returns at the deadline, or earlier when it has maxEvents events
+		events, err := i.ReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if err != nil {
+			t.Fatalf("Received %d of %d IN_CREATE events, then: %v", created, subfolders+1, err)
+		}
+
+		for _, event := range events {
+			if !event.Is(IN_CREATE) {
+				continue
+			}
+
+			if event.EntryName != subfolder(created) {
+				t.Fatalf("Expected IN_CREATE for subfolder %d, but got %v", created, event)
+			}
+			created++
+
+			if created != subfolders {
+				continue
+			}
+
+			err = os.Mkdir(filepath.Join(dir, subfolder(subfolders)), os.ModePerm)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

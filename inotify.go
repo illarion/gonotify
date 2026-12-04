@@ -20,6 +20,8 @@ import (
 const (
 	// maxEvents is the maximum number of events to read in one syscall
 	maxEvents = 1024
+	// readBufferSize is the size of the buffer for one read: maxEvents records with the longest name
+	readBufferSize = maxEvents * (syscall.SizeofInotifyEvent + syscall.NAME_MAX + 1)
 )
 
 type addWatchResult struct {
@@ -47,6 +49,44 @@ type rmPathRequest struct {
 type eventItem struct {
 	InotifyEvent
 	err error
+}
+
+// inotifyEventHeader is the fixed part of struct inotify_event from sys/inotify.h.
+// syscall.InotifyEvent is not used for it: that type has a field for the name, which makes it
+// 20 bytes long, while the kernel writes 16 bytes when the event has no name
+type inotifyEventHeader struct {
+	Wd     int32
+	Mask   uint32
+	Cookie uint32
+	Len    uint32
+}
+
+// the build fails when inotifyEventHeader does not have the size of the kernel header
+var _ = [1]struct{}{}[unsafe.Sizeof(inotifyEventHeader{})-syscall.SizeofInotifyEvent]
+
+// bytes returns the memory of the header, to copy it from or to a buffer of the kernel
+func (h *inotifyEventHeader) bytes() []byte {
+	return (*[syscall.SizeofInotifyEvent]byte)(unsafe.Pointer(h))[:]
+}
+
+// parseEvent decodes the inotify_event record at the start of buf. It returns the header, the
+// name and the size of the record in bytes. ok is false when buf does not hold a whole record
+func parseEvent(buf []byte) (header inotifyEventHeader, name string, size int, ok bool) {
+	if len(buf) < syscall.SizeofInotifyEvent {
+		return header, "", 0, false
+	}
+
+	copy(header.bytes(), buf)
+
+	// the comparison is in uint64: on a 32-bit platform int(header.Len) can be negative
+	if uint64(header.Len) > uint64(len(buf)-syscall.SizeofInotifyEvent) {
+		return header, "", 0, false
+	}
+
+	size = syscall.SizeofInotifyEvent + int(header.Len)
+	name = strings.TrimRight(string(buf[syscall.SizeofInotifyEvent:size]), "\x00")
+
+	return header, name, size, true
 }
 
 // Inotify is the low level wrapper around inotify_init(), inotify_add_watch() and inotify_rm_watch()
@@ -105,7 +145,7 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 
 		// reusable buffers for reading inotify events. Make sure they're not
 		// leaked into other goroutines, as they're not thread safe
-		buf := make([]byte, maxEvents*(syscall.SizeofInotifyEvent+syscall.NAME_MAX+1))
+		buf := make([]byte, readBufferSize)
 
 		for {
 
@@ -152,30 +192,14 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 				}
 			}
 
-			if n < syscall.SizeofInotifyEvent {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-					continue
-				}
-			}
-
 			offset := 0
-			for offset+syscall.SizeofInotifyEvent <= n {
-				event := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[offset]))
-				var name string
-				{
-					nameStart := offset + syscall.SizeofInotifyEvent
-					nameEnd := offset + syscall.SizeofInotifyEvent + int(event.Len)
-
-					if nameEnd > n {
-						continue
-					}
-
-					name = strings.TrimRight(string(buf[nameStart:nameEnd]), "\x00")
-					offset = nameEnd
+			for offset < n {
+				event, name, size, ok := parseEvent(buf[offset:n])
+				if !ok {
+					// the kernel writes whole records only, so the rest of the buffer is not usable
+					break
 				}
+				offset += size
 
 				req := getPathRequest{wd: int(event.Wd), result: make(chan string)}
 				var watchName string
