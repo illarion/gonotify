@@ -86,8 +86,8 @@ type InotifyEvent struct {
 	// Empty when the event is for the watched file or directory itself.
 	// It is not the field Name of v3: Name held the full path, which is now in Path
 	EntryName string
-	// Full path of the file or directory: path of the watch joined with EntryName.
-	// In v3 this value was in the field Name
+	// Full path of the file or directory: path of the watch joined with EntryName, in its
+	// clean form (see filepath.Clean). In v3 this value was in the field Name
 	Path string
 	// Contains bits that describe the event that occurred
 	Mask uint32

@@ -73,7 +73,7 @@ func main() {
 | Field | Content |
 |---|---|
 | `Wd` | Watch descriptor, the value that `AddWatch` returned. |
-| `Path` | Full path of the file or directory: the path of the watch joined with `EntryName`. |
+| `Path` | Full path of the file or directory: the path of the watch joined with `EntryName`, in its clean form (see `filepath.Clean`). |
 | `EntryName` | Name of the file or directory inside the watched directory, as `event->name` in C. Empty when the event is for the watched file or directory itself. |
 | `Mask` | Bits that describe the event. `IN_ISDIR` is set when the subject of the event is a directory. |
 | `Cookie` | Usually 0. Linked events, like `IN_MOVED_FROM` and `IN_MOVED_TO`, have an equal cookie. |
@@ -94,7 +94,7 @@ The three primitives do not deliver the same events:
 
 * `Inotify` delivers each event that the kernel sends for the masks passed to `AddWatch`, directory events included. One event is not delivered: `Inotify` consumes `IN_IGNORED` and removes that watch from its list.
 * `DirWatcher` delivers file events from the root folder and from all subfolders, for the events in `fileMask`. It drops the events that have `IN_ISDIR`, and it consumes `IN_DELETE_SELF`: it uses these events to add and remove its own watches. At start it sends an `IN_CREATE` event for each file that already exists. It does the same for the files in a new subfolder, and in a folder that is moved into the tree or renamed inside it. So such a file can produce more than one `IN_CREATE` event. These generated events carry no watch descriptor (`Wd` is 0), and `fileMask` applies to them too.
-* `FileWatcher` watches the parent directory of each listed file with `mask`. It delivers only the events whose `Path` is equal to one of the listed paths.
+* `FileWatcher` watches the parent directory of each listed file with `mask`. It delivers only the events of the listed files. `Path` is the listed path of the file in its clean form, see `filepath.Clean`.
 
 All three primitives deliver `IN_Q_OVERFLOW`. The kernel sends this event when the queue of the inotify instance is full, which means that events are lost. The event belongs to no watch: `Wd` is -1, and `Path` and `EntryName` are empty. `DirWatcher` and `FileWatcher` deliver it for each mask. After this event, read the state of the files again. `DirWatcher` can have no watch on a subfolder that was created during the loss; create a new `DirWatcher` to watch it.
 
@@ -131,6 +131,9 @@ Replace `event.Name` with `event.Path` to keep the behavior of v3. The same appl
 * After a subfolder is renamed inside the tree, `DirWatcher` sends the events for its files with the new path. v3 sent them with the old path. `DirWatcher` also sends an `IN_CREATE` event with the new path for each file that is in the folder.
 * `DirWatcher` removes its watches from a folder that is moved out of the tree. v3 kept them: it sent events for files outside of the tree, with the paths from before the move.
 * `NewDirWatcher` returns an error when the root folder is missing, is not a folder, or is not readable. v3 returned a `DirWatcher` that had no watch. A subfolder that is not readable is skipped, as in v3. A root that is a symbolic link to a folder is watched through the link; v3 added no watch for it.
+* `FileWatcher` delivers the events of a listed path that is not clean, like `dir/./file` or `dir//file`. v3 delivered no events for such a path. `FileWatcher` also delivers the events of each listed file when two listed files are in one folder that has two paths, for example through a symbolic link. v3 delivered the events of only one of them.
+* `NewFileWatcher` closes its inotify instance when it returns an error. v3 left the instance open until the context was cancelled.
+* `NewFileWatcher` returns an error for an empty listed path. v3 watched the current folder for it and delivered no events.
 * `Inotify`, `DirWatcher` and `FileWatcher` deliver `IN_Q_OVERFLOW` when the kernel loses events. v3 dropped this event, so the loss was not visible.
 * `Inotify` keeps one path for each watch descriptor. When `AddWatch` returns a descriptor that already has another path, for example after a rename, `RmWatch` accepts only the new path. v3 accepted the two paths. `Inotify` does not follow a rename by itself: the events of a renamed file or folder keep the path that the last `AddWatch` for it received.
 * `Inotify.RmWd` and `Inotify.RmWatch` return an error for an unknown watch descriptor or path. In v3 they blocked until the context was cancelled ([#11](https://github.com/illarion/gonotify/pull/11)).

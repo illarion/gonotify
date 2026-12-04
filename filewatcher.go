@@ -2,6 +2,7 @@ package gonotify
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 )
@@ -13,7 +14,55 @@ type FileWatcher struct {
 	done chan struct{}
 }
 
+// watchFiles adds a watch for the folder of each listed file. It returns the listed paths in
+// their clean form, by the watch descriptor of the folder and by the name of the file.
+// An event is found by these two values and not by its path: one folder can have more than
+// one path, and Inotify keeps only one of them
+func watchFiles(i *Inotify, mask uint32, files []string) (map[int]map[string]string, error) {
+	listed := make(map[int]map[string]string)
+
+	// The watch descriptor of each folder, by the path of the folder. A folder is watched one
+	// time: so the files of one folder path are with one descriptor
+	wds := make(map[string]int)
+
+	for _, file := range files {
+		if file == "" {
+			return nil, errors.New("empty file path")
+		}
+
+		// "dir/./file" and "dir/file/" are the file "file" in the folder "dir"
+		file = filepath.Clean(file)
+		dir := filepath.Dir(file)
+
+		wd, ok := wds[dir]
+		if !ok {
+			var err error
+			wd, err = i.AddWatch(dir, mask)
+			if err != nil {
+				return nil, err
+			}
+			wds[dir] = wd
+		}
+
+		name := filepath.Base(file)
+		if dir == file {
+			// "." and "/" are their own folders: their events have no name
+			name = ""
+		}
+
+		if listed[wd] == nil {
+			listed[wd] = make(map[string]string)
+		}
+		listed[wd][name] = file
+	}
+
+	return listed, nil
+}
+
 // NewFileWatcher creates FileWatcher with provided inotify mask and list of files to wait events for.
+// The Path of an event for a listed file is the listed path in its clean form, see
+// filepath.Clean. It returns an error when a listed path is empty, or when it cannot watch
+// the folder of a listed file.
 func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWatcher, error) {
 
 	f := &FileWatcher{
@@ -21,19 +70,20 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 		done: make(chan struct{}),
 	}
 
+	// cancel closes the Inotify instance when NewFileWatcher returns an error
+	ctx, cancel := context.WithCancel(ctx)
+
 	inotify, err := NewInotify(ctx)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 
-	expectedPaths := make(map[string]bool)
-
-	for _, file := range files {
-		_, err := inotify.AddWatch(filepath.Dir(file), mask)
-		if err != nil {
-			return nil, err
-		}
-		expectedPaths[file] = true
+	listed, err := watchFiles(inotify, mask, files)
+	if err != nil {
+		cancel()
+		<-inotify.Done()
+		return nil, err
 	}
 
 	events := make(chan FileEvent)
@@ -87,9 +137,14 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 					return
 				}
 
-				// IN_Q_OVERFLOW has no path. It tells that events are lost, also for the listed files
-				if !expectedPaths[event.Path] && !event.Is(IN_Q_OVERFLOW) {
+				// IN_Q_OVERFLOW has no watch. It tells that events are lost, also for the listed files
+				path, isListed := listed[event.Wd][event.EntryName]
+				if !isListed && !event.Is(IN_Q_OVERFLOW) {
 					continue
+				}
+
+				if isListed {
+					event.Path = path
 				}
 
 				select {
@@ -104,6 +159,8 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 	go func() {
 		<-inotify.Done()
 		wg.Wait()
+		// The context is done here. This call only releases the derived context on each path
+		cancel()
 		close(f.done)
 	}()
 
