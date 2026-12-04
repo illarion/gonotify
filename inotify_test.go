@@ -341,4 +341,52 @@ func TestInotify(t *testing.T) {
 		}
 
 	})
+
+	t.Run("Bug #14 RmWd() never returns for unknown watch descriptor", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		i, err := NewInotify(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		result := make(chan error, 1)
+		go func() {
+			result <- i.RmWd(12345)
+		}()
+
+		select {
+		case err := <-result:
+			if err == nil {
+				t.Error("Expected error, but got nil")
+			}
+		case <-time.After(1 * time.Second):
+			t.Error("RmWd did not return")
+		}
+	})
+
+	t.Run("Bug #14 RmWatch() never returns for unknown path", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		i, err := NewInotify(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		result := make(chan error, 1)
+		go func() {
+			result <- i.RmWatch(filepath.Join(dir, "not-watched"))
+		}()
+
+		select {
+		case err := <-result:
+			if err == nil {
+				t.Error("Expected error, but got nil")
+			}
+		case <-time.After(1 * time.Second):
+			t.Error("RmWatch did not return")
+		}
+	})
 }

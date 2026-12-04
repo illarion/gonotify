@@ -143,6 +143,75 @@ func TestDirWatcherKernelMask(t *testing.T) {
 	}
 }
 
+// Issue #14: DirWatcher must keep delivering events after a watched subfolder is removed.
+// The removal produces IN_DELETE_SELF and IN_IGNORED, and both ask Inotify to remove the same
+// watch descriptor.
+func TestDirWatcherRemovedSubfolder(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
+		t.Skip("/proc/self/fdinfo is not available:", err)
+	}
+
+	dir, err := ioutil.TempDir("", "TestDirWatcherRemovedSubfolder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CLOSE_WRITE, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subdir := filepath.Join(dir, "subfolder")
+	probe := filepath.Join(dir, "probe")
+
+	// the order in which the two removal requests arrive is not fixed, so repeat the cycle
+	for cycle := 1; cycle <= 20; cycle++ {
+		err = os.Mkdir(subdir, os.ModePerm)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// wait until DirWatcher watches the new subfolder
+		waitKernelWatchMask(t, subdir)
+
+		err = os.Remove(subdir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = ioutil.WriteFile(probe, []byte("x"), 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case e := <-dw.C:
+			if e.Path != probe {
+				t.Fatalf("Wrong event received: %v", e)
+			}
+		case <-time.After(3 * time.Second):
+			// output traces of all goroutines of the current program
+			buf := make([]byte, 1<<16)
+			n := runtime.Stack(buf, true)
+			t.Logf("=== BEGIN goroutine stack dump ===\n%s\n=== END goroutine stack dump ===\n", buf[:n])
+
+			t.Fatalf("No event for a write in the root folder after %d create+remove cycles", cycle)
+		}
+	}
+
+	cancel()
+
+	select {
+	case <-dw.Done():
+	case <-time.After(5 * time.Second):
+		t.Error("DirWatcher did not close")
+	}
+}
+
 func TestDirWatcher(t *testing.T) {
 	ctx := context.Background()
 

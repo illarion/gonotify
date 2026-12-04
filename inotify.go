@@ -213,6 +213,8 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 						result:  result,
 					}:
 					case <-time.After(1 * time.Second):
+						// the request was not delivered, so there will be no reply
+						continue
 					}
 
 					select {
@@ -299,32 +301,44 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 				case <-ctx.Done():
 				}
 			case req := <-inotify.rmByWdIn:
-				var err error
-				if pathName, ok := paths[req.wd]; !ok {
-					err = errors.New("watch descriptor not found")
-				} else {
-					if !req.ignored {
-						_, err = syscallf.InotifyRmWatch(fd, req.wd)
+				pathName, ok := paths[req.wd]
+				if !ok {
+					// The watch is already removed: IN_DELETE_SELF and IN_IGNORED both ask to remove
+					// the same wd. Reply anyway, the sender waits for the result
+					select {
+					case req.result <- errors.New("watch descriptor not found"):
+					case <-ctx.Done():
 					}
-
-					delete(watches, pathName)
-					delete(paths, req.wd)
+					continue
 				}
+
+				var err error
+				if !req.ignored {
+					_, err = syscallf.InotifyRmWatch(fd, req.wd)
+				}
+
+				delete(watches, pathName)
+				delete(paths, req.wd)
 
 				select {
 				case req.result <- err:
 				case <-ctx.Done():
 				}
 			case req := <-inotify.rmByPathIn:
-				var err error
-				if wd, ok := watches[req.pathName]; !ok {
-					err = errors.New("watch path not found")
-				} else {
-					_, err = syscallf.InotifyRmWatch(fd, wd)
-
-					delete(watches, req.pathName)
-					delete(paths, wd)
+				wd, ok := watches[req.pathName]
+				if !ok {
+					// Reply anyway, the sender waits for the result
+					select {
+					case req.result <- errors.New("watch path not found"):
+					case <-ctx.Done():
+					}
+					continue
 				}
+
+				_, err := syscallf.InotifyRmWatch(fd, wd)
+
+				delete(watches, req.pathName)
+				delete(paths, wd)
 
 				select {
 				case req.result <- err:
