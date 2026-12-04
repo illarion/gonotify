@@ -1,3 +1,3 @@
-module github.com/illarion/gonotify/v3
+module github.com/illarion/gonotify/v4
 
 go 1.12

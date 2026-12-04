@@ -87,7 +87,7 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 					return
 				}
 
-				if !expectedPaths[event.Name] {
+				if !expectedPaths[event.Path] {
 					continue
 				}
 

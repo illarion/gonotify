@@ -14,7 +14,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/illarion/gonotify/v3/syscallf"
+	"github.com/illarion/gonotify/v4/syscallf"
 )
 
 const (
@@ -189,11 +189,10 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 					continue
 				}
 
-				name = filepath.Join(watchName, name)
-
 				inotifyEvent := InotifyEvent{
 					Wd:     int(event.Wd),
 					Name:   name,
+					Path:   filepath.Join(watchName, name),
 					Mask:   event.Mask,
 					Cookie: event.Cookie,
 				}

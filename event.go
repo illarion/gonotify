@@ -82,8 +82,11 @@ func InMaskToString(in_mask uint32) string {
 type InotifyEvent struct {
 	// Watch descriptor
 	Wd int
-	// File or directory name
+	// File or directory name relative to the watched directory, as event->name in C.
+	// Empty when the event is for the watched file or directory itself
 	Name string
+	// Full path of the file or directory: path of the watch joined with Name
+	Path string
 	// Contains bits that describe the event that occurred
 	Mask uint32
 	// Usually 0, but if events (like IN_MOVED_FROM and IN_MOVED_TO) are linked then they will have equal cookie
@@ -91,11 +94,11 @@ type InotifyEvent struct {
 }
 
 func (i InotifyEvent) GoString() string {
-	return fmt.Sprintf("gonotify.InotifyEvent{Wd=%#v, Name=%s, Cookie=%#v, Mask=%#v=%s}", i.Wd, i.Name, i.Cookie, i.Mask, InMaskToString(i.Mask))
+	return fmt.Sprintf("gonotify.InotifyEvent{Wd=%#v, Name=%s, Path=%s, Cookie=%#v, Mask=%#v=%s}", i.Wd, i.Name, i.Path, i.Cookie, i.Mask, InMaskToString(i.Mask))
 }
 
 func (i InotifyEvent) String() string {
-	return fmt.Sprintf("{Wd=%d, Name=%s, Cookie=%d, Mask=%s}", i.Wd, i.Name, i.Cookie, InMaskToString(i.Mask))
+	return fmt.Sprintf("{Wd=%d, Name=%s, Path=%s, Cookie=%d, Mask=%s}", i.Wd, i.Name, i.Path, i.Cookie, InMaskToString(i.Mask))
 }
 
 // IsAny returns true if any of the in_mask is set in the event

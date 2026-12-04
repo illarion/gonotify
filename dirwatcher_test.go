@@ -39,8 +39,12 @@ func TestDirWatcher(t *testing.T) {
 
 		e := <-dw.C
 
-		if e.Name != filepath.Join(dir, "f1") {
-			t.Fail()
+		if e.Name != "f1" {
+			t.Error("Expected Name f1 but got", e.Name)
+		}
+
+		if e.Path != filepath.Join(dir, "f1") {
+			t.Error("Expected Path", filepath.Join(dir, "f1"), "but got", e.Path)
 		}
 
 		cancel()
@@ -82,7 +86,11 @@ func TestDirWatcher(t *testing.T) {
 			t.Errorf("EOF event received: %v", e)
 		}
 
-		if e.Name != filepath.Join(dir, "subfolder", "f1") {
+		if e.Name != "f1" {
+			t.Errorf("Wrong event received: %v", e)
+		}
+
+		if e.Path != filepath.Join(dir, "subfolder", "f1") {
 			t.Errorf("Wrong event received: %v", e)
 		}
 

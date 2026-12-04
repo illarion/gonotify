@@ -41,7 +41,8 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 			//fake event for existing files
 			queue = append(queue, FileEvent{
 				InotifyEvent: InotifyEvent{
-					Name: path,
+					Name: f.Name(),
+					Path: path,
 					Mask: IN_CREATE,
 				},
 			})
@@ -109,7 +110,7 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 					// After the watch for subfolder is added, it may be already late to detect files
 					// created there right after subfolder creation, so we should generate such events
 					// ourselves:
-					filepath.Walk(event.Name, func(path string, f os.FileInfo, err error) error {
+					filepath.Walk(event.Path, func(path string, f os.FileInfo, err error) error {
 						if err != nil {
 							return nil
 						}
@@ -121,7 +122,8 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 								return nil
 							case events <- FileEvent{
 								InotifyEvent: InotifyEvent{
-									Name: path,
+									Name: f.Name(),
+									Path: path,
 									Mask: IN_CREATE,
 								},
 							}: //noop
@@ -132,7 +134,7 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 					})
 
 					// Wait for further files to be added
-					i.AddWatch(event.Name, IN_ALL_EVENTS)
+					i.AddWatch(event.Path, IN_ALL_EVENTS)
 
 					continue
 				}

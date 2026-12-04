@@ -2,13 +2,13 @@
 
 Simple Golang inotify wrapper.
 
-[![GoDoc](https://godoc.org/github.com/illarion/gonotify/v3?status.svg)](https://godoc.org/github.com/illarion/gonotify/v3)
+[![GoDoc](https://godoc.org/github.com/illarion/gonotify/v4?status.svg)](https://godoc.org/github.com/illarion/gonotify/v4)
 
 ### Provides following primitives:
 
 * Low level
   * `Inotify` - wrapper around [inotify(7)](http://man7.org/linux/man-pages/man7/inotify.7.html)
-  * `InotifyEvent` - generated file/folder event. Contains `Name` (full path), `Wd` - watch descriptor and `Mask` that describes the event.
+  * `InotifyEvent` - generated file/folder event. Contains `Name` (file name, as `event->name` in C), `Path` (full path), `Wd` - watch descriptor and `Mask` that describes the event.
 
 * Higher level
   * `FileWatcher` - higher level utility, helps to watch the list of files for changes, creation or removal
@@ -24,7 +24,7 @@ package main
 
 import (
   "fmt"
-  "github.com/illarion/gonotify/v3"
+  "github.com/illarion/gonotify/v4"
   "time"
   "context"
 )
@@ -45,11 +45,11 @@ func main() {
       fmt.Printf("Event: %s\n", event)
 
       if event.Is(gonotify.IN_CREATE) {
-        fmt.Printf("File created: %s\n", event.Name)
+        fmt.Printf("File created: %s\n", event.Path)
       }
 
       if event.IsAny(gonotify.IN_CLOSE, gonotify.IN_CLOSE_WRITE) {
-        fmt.Printf("File closed: %s\n", event.Name)
+        fmt.Printf("File closed: %s\n", event.Path)
       }
 
     case <-time.After(5 * time.Second):
