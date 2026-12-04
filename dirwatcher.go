@@ -30,6 +30,11 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 
 	queue := make([]FileEvent, 0, 100)
 
+	// Ask the kernel only for the events from fileMask and for the events DirWatcher needs for
+	// itself: IN_CREATE to find new subfolders and IN_DELETE_SELF to drop the removed ones.
+	// Bits of fileMask that are not events (like IN_ONESHOT) are not passed to the kernel.
+	watchMask := fileMask&IN_ALL_EVENTS | IN_CREATE | IN_DELETE_SELF
+
 	err = filepath.Walk(root, func(path string, f os.FileInfo, err error) error {
 
 		if err != nil {
@@ -49,7 +54,7 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 
 			return nil
 		}
-		_, err = i.AddWatch(path, IN_ALL_EVENTS)
+		_, err = i.AddWatch(path, watchMask)
 		return err
 	})
 
@@ -134,7 +139,7 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 					})
 
 					// Wait for further files to be added
-					i.AddWatch(event.Path, IN_ALL_EVENTS)
+					i.AddWatch(event.Path, watchMask)
 
 					continue
 				}

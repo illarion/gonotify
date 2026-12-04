@@ -6,10 +6,142 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
+
+// kernelWatchMask returns the mask that the kernel holds for the inotify watch of this process
+// on the given directory. The watch is found in /proc/self/fdinfo by the inode of the directory.
+func kernelWatchMask(dir string) (uint32, bool, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return 0, false, err
+	}
+
+	ino := "ino:" + strconv.FormatUint(uint64(info.Sys().(*syscall.Stat_t).Ino), 16)
+
+	fds, err := ioutil.ReadDir("/proc/self/fdinfo")
+	if err != nil {
+		return 0, false, err
+	}
+
+	for _, fd := range fds {
+		data, err := ioutil.ReadFile(filepath.Join("/proc/self/fdinfo", fd.Name()))
+		if err != nil {
+			// the descriptor can be closed between ReadDir and ReadFile
+			continue
+		}
+
+		// inotify wd:1 ino:a0001 sdev:800013 mask:fff ignored_mask:0 ...
+		for _, line := range strings.Split(string(data), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 5 || fields[0] != "inotify" || fields[2] != ino {
+				continue
+			}
+
+			mask, err := strconv.ParseUint(strings.TrimPrefix(fields[4], "mask:"), 16, 32)
+			if err != nil {
+				return 0, false, err
+			}
+
+			return uint32(mask), true, nil
+		}
+	}
+
+	return 0, false, nil
+}
+
+// waitKernelWatchMask waits until this process has an inotify watch on the given directory
+// and returns the mask that the kernel holds for it.
+func waitKernelWatchMask(t *testing.T, dir string) uint32 {
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		mask, found, err := kernelWatchMask(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if found {
+			return mask
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("No inotify watch on %s in /proc/self/fdinfo", dir)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Issue #13: DirWatcher must register in the kernel only the events from fileMask and the events
+// it needs for itself (IN_CREATE, IN_DELETE_SELF), instead of IN_ALL_EVENTS.
+func TestDirWatcherKernelMask(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
+		t.Skip("/proc/self/fdinfo is not available:", err)
+	}
+
+	// bits of the kernel mask that depend on the mask passed to inotify_add_watch
+	const maskBits = IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK
+	const expected = IN_CLOSE_WRITE | IN_CREATE | IN_DELETE_SELF
+
+	tests := []struct {
+		name     string
+		fileMask uint32
+	}{
+		{"EventsOnly", IN_CLOSE_WRITE},
+		{"FlagsAreNotPassedToKernel", IN_CLOSE_WRITE | IN_ONESHOT | IN_EXCL_UNLINK},
+	}
+
+	for _, test := range tests {
+		fileMask := test.fileMask
+
+		t.Run(test.name, func(t *testing.T) {
+			dir, err := ioutil.TempDir("", "TestDirWatcherKernelMask")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			dw, err := NewDirWatcher(ctx, fileMask, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mask := waitKernelWatchMask(t, dir)
+			if mask&maskBits != expected {
+				t.Errorf("Kernel mask of the root folder is %#x, but expected %#x", mask&maskBits, expected)
+			}
+
+			// the watch for a folder created later is added in another place
+			subdir := filepath.Join(dir, "subfolder")
+			err = os.Mkdir(subdir, os.ModePerm)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mask = waitKernelWatchMask(t, subdir)
+			if mask&maskBits != expected {
+				t.Errorf("Kernel mask of the subfolder is %#x, but expected %#x", mask&maskBits, expected)
+			}
+
+			cancel()
+
+			select {
+			case <-dw.Done():
+			case <-time.After(5 * time.Second):
+				t.Error("DirWatcher did not close")
+			}
+		})
+	}
+}
 
 func TestDirWatcher(t *testing.T) {
 	ctx := context.Background()
