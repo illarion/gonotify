@@ -6,6 +6,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -139,12 +140,8 @@ func TestInotifyDoneAfterCancel(t *testing.T) {
 	}{
 		{name: "NoWatch"},
 		{name: "OneWatch", watch: true},
-		{name: "WatchRemovedByWd", watch: true, then: func(i *Inotify, dir string, wd int) error {
-			return i.RmWd(wd)
-		}},
-		{name: "WatchRemovedByPath", watch: true, then: func(i *Inotify, dir string, wd int) error {
-			return i.RmWatch(dir)
-		}},
+		{name: "WatchRemovedByWd", watch: true, then: rmByWd},
+		{name: "WatchRemovedByPath", watch: true, then: rmByPath},
 		{name: "WatchedFolderRemoved", watch: true, then: func(i *Inotify, dir string, wd int) error {
 			return os.Remove(dir)
 		}},
@@ -1016,6 +1013,438 @@ func TestInotify(t *testing.T) {
 			}
 		case <-time.After(1 * time.Second):
 			t.Error("RmWatch did not return")
+		}
+	})
+}
+
+// newTestInotify returns an Inotify instance and an empty folder for one test. The returned
+// function stops the instance and removes the folder.
+func newTestInotify(t *testing.T) (*Inotify, string, func()) {
+	dir, err := ioutil.TempDir("", "TestInotify")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := func() {
+		cancel()
+		os.RemoveAll(dir)
+	}
+
+	i, err := NewInotify(ctx)
+	if err != nil {
+		done()
+		t.Fatal(err)
+	}
+
+	return i, dir, done
+}
+
+// childEvent returns the event that Inotify delivers for the entry name of the watched
+// folder dir.
+func childEvent(wd int, dir string, name string, mask uint32) InotifyEvent {
+	return InotifyEvent{Wd: wd, EntryName: name, Path: filepath.Join(dir, name), Mask: mask}
+}
+
+// readEvents reads events of i until it has count events. It fails the test after 3 seconds.
+func readEvents(t *testing.T, i *Inotify, count int) []InotifyEvent {
+	var events []InotifyEvent
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(events) < count {
+		if time.Now().After(deadline) {
+			t.Fatalf("Timeout: expected %d events, but got %v", count, events)
+		}
+
+		// ReadDeadline returns at its deadline, so the deadline is short
+		read, err := i.ReadDeadline(time.Now().Add(2 * time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, read...)
+	}
+
+	return events
+}
+
+// expectEvents fails the test when the next events of i are not the expected ones.
+func expectEvents(t *testing.T, i *Inotify, expected ...InotifyEvent) {
+	events := readEvents(t, i, len(expected))
+	if !reflect.DeepEqual(events, expected) {
+		t.Fatalf("Expected %v, but got %v", expected, events)
+	}
+}
+
+// expectNoEvents fails the test when i has an event that is older than a new probe event.
+// The kernel keeps the order of the events of one instance. So the probe event is the next
+// event only when no other event waits.
+func expectNoEvents(t *testing.T, i *Inotify) {
+	dir, err := ioutil.TempDir("", "TestInotifyProbe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	wd, err := i.AddWatch(dir, IN_CREATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(dir, "probe"))
+	expectEvents(t, i, childEvent(wd, dir, "probe", IN_CREATE))
+
+	err = i.RmWd(wd)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// expectNoWatch fails the test when Inotify still has the watch wd in its list.
+func expectNoWatch(t *testing.T, i *Inotify, wd int) {
+	err := i.RmWd(wd)
+
+	// With the watch in its list, Inotify asks the kernel, and RmWd returns nil or the error
+	// number of the kernel
+	if _, fromKernel := err.(syscall.Errno); err == nil || fromKernel {
+		t.Errorf("Inotify still has the watch %d: RmWd returned %v", wd, err)
+	}
+}
+
+func rmByWd(i *Inotify, dir string, wd int) error {
+	return i.RmWd(wd)
+}
+
+func rmByPath(i *Inotify, dir string, wd int) error {
+	return i.RmWatch(dir)
+}
+
+// The events that Inotify delivers for the usual operations: each field of each event.
+func TestInotifyEvents(t *testing.T) {
+	t.Run("FileInWatchedFolder", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		defer done()
+
+		wd, err := i.AddWatch(dir, IN_ALL_EVENTS)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		file := filepath.Join(dir, "f")
+		event := func(mask uint32) InotifyEvent {
+			return childEvent(wd, dir, "f", mask)
+		}
+
+		writeFile(t, file)
+		expectEvents(t, i, event(IN_CREATE), event(IN_OPEN), event(IN_MODIFY), event(IN_CLOSE_WRITE))
+
+		_, err = ioutil.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectEvents(t, i, event(IN_OPEN), event(IN_ACCESS), event(IN_CLOSE_NOWRITE))
+
+		err = os.Chmod(file, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectEvents(t, i, event(IN_ATTRIB))
+
+		err = os.Remove(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectEvents(t, i, event(IN_DELETE))
+	})
+
+	t.Run("SubfolderInWatchedFolder", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		defer done()
+
+		wd, err := i.AddWatch(dir, IN_CREATE|IN_DELETE)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sub := filepath.Join(dir, "sub")
+
+		err = os.Mkdir(sub, os.ModePerm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectEvents(t, i, childEvent(wd, dir, "sub", IN_CREATE|IN_ISDIR))
+
+		err = os.Remove(sub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectEvents(t, i, childEvent(wd, dir, "sub", IN_DELETE|IN_ISDIR))
+	})
+
+	// IN_MOVED_FROM and IN_MOVED_TO of one rename have the same cookie, which is not 0.
+	t.Run("RenameBetweenWatchedFolders", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		defer done()
+
+		from := filepath.Join(dir, "from")
+		to := filepath.Join(dir, "to")
+
+		wds := make(map[string]int)
+		for _, folder := range []string{from, to} {
+			err := os.Mkdir(folder, os.ModePerm)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wds[folder], err = i.AddWatch(folder, IN_MOVE)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeFile(t, filepath.Join(from, "old"))
+
+		err := os.Rename(filepath.Join(from, "old"), filepath.Join(to, "new"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		events := readEvents(t, i, 2)
+		cookie := events[0].Cookie
+		if cookie == 0 {
+			t.Errorf("Expected a cookie for a rename, but got 0")
+		}
+
+		movedFrom := childEvent(wds[from], from, "old", IN_MOVED_FROM)
+		movedFrom.Cookie = cookie
+		movedTo := childEvent(wds[to], to, "new", IN_MOVED_TO)
+		movedTo.Cookie = cookie
+
+		expected := []InotifyEvent{movedFrom, movedTo}
+		if !reflect.DeepEqual(events, expected) {
+			t.Errorf("Expected %v, but got %v", expected, events)
+		}
+	})
+
+	// A watch on a file: the events have no name, and Path is the path of the file.
+	t.Run("WatchedFile", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		defer done()
+
+		file := filepath.Join(dir, "f")
+		writeFile(t, file)
+
+		wd, err := i.AddWatch(file, IN_MODIFY|IN_CLOSE_WRITE|IN_DELETE_SELF)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		event := func(mask uint32) InotifyEvent {
+			return InotifyEvent{Wd: wd, Path: file, Mask: mask}
+		}
+
+		f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = f.Write([]byte("y"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		expectEvents(t, i, event(IN_MODIFY), event(IN_CLOSE_WRITE))
+
+		err = os.Remove(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectEvents(t, i, event(IN_DELETE_SELF))
+
+		// The kernel removed the watch and sent IN_IGNORED. Inotify does not deliver this
+		// event: it removes the watch from its list
+		expectNoEvents(t, i)
+		expectNoWatch(t, i, wd)
+	})
+
+	// With IN_ONESHOT the kernel removes the watch after the first event.
+	t.Run("OneShot", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		defer done()
+
+		wd, err := i.AddWatch(dir, IN_CREATE|IN_ONESHOT)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		writeFile(t, filepath.Join(dir, "f1"))
+		writeFile(t, filepath.Join(dir, "f2"))
+
+		expectEvents(t, i, childEvent(wd, dir, "f1", IN_CREATE))
+		expectNoEvents(t, i)
+		expectNoWatch(t, i, wd)
+	})
+
+	// A second AddWatch for one path returns the same watch descriptor. It replaces the mask,
+	// or it adds to the mask with IN_MASK_ADD.
+	t.Run("SecondAddWatch", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		defer done()
+
+		wd, err := i.AddWatch(dir, IN_CREATE)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		file := filepath.Join(dir, "f")
+		createAndRemove := func() {
+			writeFile(t, file)
+
+			err := os.Remove(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		second, err := i.AddWatch(dir, IN_DELETE)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if second != wd {
+			t.Errorf("Expected the watch descriptor %d, but got %d", wd, second)
+		}
+
+		createAndRemove()
+		expectEvents(t, i, childEvent(wd, dir, "f", IN_DELETE))
+
+		_, err = i.AddWatch(dir, IN_CREATE|IN_MASK_ADD)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		createAndRemove()
+		expectEvents(t, i, childEvent(wd, dir, "f", IN_CREATE), childEvent(wd, dir, "f", IN_DELETE))
+	})
+
+	t.Run("AddWatchForMissingPath", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		defer done()
+
+		_, err := i.AddWatch(filepath.Join(dir, "missing"), IN_ALL_EVENTS)
+		if !os.IsNotExist(err) {
+			t.Errorf("Expected a not-exist error, but got: %v", err)
+		}
+	})
+
+	// After RmWd and after RmWatch the kernel has no watch, no events arrive, and a second
+	// removal is an error.
+	t.Run("RemovedWatch", func(t *testing.T) {
+		removals := []struct {
+			name   string
+			remove func(i *Inotify, dir string, wd int) error
+		}{
+			{"RmWd", rmByWd},
+			{"RmWatch", rmByPath},
+		}
+
+		for _, removal := range removals {
+			remove := removal.remove
+
+			t.Run(removal.name, func(t *testing.T) {
+				skipWithoutFdinfo(t)
+
+				i, dir, done := newTestInotify(t)
+				defer done()
+
+				wd, err := i.AddWatch(dir, IN_CREATE)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				err = remove(i, dir, wd)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if hasKernelWatch(t, dir) {
+					t.Error("The watch is not removed in the kernel")
+				}
+
+				writeFile(t, filepath.Join(dir, "f"))
+				expectNoEvents(t, i)
+
+				err = remove(i, dir, wd)
+				if err == nil {
+					t.Error("Expected an error for the second removal")
+				}
+			})
+		}
+	})
+
+	t.Run("ReadDeadline", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		defer done()
+
+		wd, err := i.AddWatch(dir, IN_CREATE)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// a deadline in the past: ReadDeadline returns at once, without events
+		events, err := i.ReadDeadline(time.Now().Add(-time.Second))
+		if err != nil || len(events) != 0 {
+			t.Errorf("Expected no events and no error, but got %v, %v", events, err)
+		}
+
+		writeFile(t, filepath.Join(dir, "f"))
+
+		// ReadDeadline waits until the deadline, also when it has an event
+		start := time.Now()
+		events, err = i.ReadDeadline(start.Add(100 * time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if time.Since(start) < 100*time.Millisecond {
+			t.Errorf("ReadDeadline returned %v before its deadline", time.Since(start))
+		}
+
+		// on a slow machine the event can arrive after the deadline
+		if len(events) == 0 {
+			events = readEvents(t, i, 1)
+		}
+
+		expected := []InotifyEvent{childEvent(wd, dir, "f", IN_CREATE)}
+		if !reflect.DeepEqual(events, expected) {
+			t.Errorf("Expected %v, but got %v", expected, events)
+		}
+
+		done()
+
+		_, err = i.ReadDeadline(time.Now().Add(time.Second))
+		if err == nil {
+			t.Error("Expected an error after the context is cancelled")
+		}
+	})
+
+	t.Run("CallsAfterCancel", func(t *testing.T) {
+		i, dir, done := newTestInotify(t)
+		done()
+		waitDone(t, "Inotify", i.Done())
+
+		_, err := i.AddWatch(dir, IN_CREATE)
+		if err == nil {
+			t.Error("Expected an error from AddWatch")
+		}
+
+		err = i.RmWd(1)
+		if err == nil {
+			t.Error("Expected an error from RmWd")
+		}
+
+		err = i.RmWatch(dir)
+		if err == nil {
+			t.Error("Expected an error from RmWatch")
 		}
 	})
 }
