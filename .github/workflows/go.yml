@@ -10,16 +10,23 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    strategy:
+      # a failure in one Go version must not cancel the run of the other one
+      fail-fast: false
+      matrix:
+        go-version: [ '1.17', 'stable' ]
     steps:
     - uses: actions/checkout@v4
 
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: 1.17
+        go-version: ${{ matrix.go-version }}
 
     - name: Build
       run: go build -v ./...
 
     - name: Test
-      run: go test -v ./...
+      # -race also enables checkptr, which finds wrong unsafe.Pointer conversions.
+      # -count=3 repeats the tests: some results depend on goroutine scheduling
+      run: go test -v -race -count=3 ./...
