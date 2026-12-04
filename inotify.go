@@ -92,12 +92,13 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 	go func() {
 		//defer cancel()
 		<-ctx.Done()
-		//file.Close()
+		// Wake the reader goroutine: it waits in file.Read when the kernel has no event to send
+		file.SetReadDeadline(time.Now())
 		wg.Done()
 	}()
 
 	wg.Add(1)
-	// read events goroutine. Only this goroutine can read or close the inotify file descriptor
+	// read events goroutine. Only this goroutine reads the inotify file descriptor
 	go func() {
 		defer wg.Done()
 		defer close(inotify.eventsOut)
@@ -126,6 +127,13 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 
 				n, err = file.Read(buf)
 				if err != nil {
+
+					// the read deadline interrupts the read when the context is done
+					select {
+					case <-ctx.Done():
+						return
+					default:
+					}
 
 					// if we got an error, we should return
 					select {
@@ -282,12 +290,8 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 					}
 				}
 
-				for _, w := range watches {
-					_, err := syscallf.InotifyRmWatch(fd, w)
-					if err != nil {
-						continue
-					}
-				}
+				// The watches are not removed here one by one: the kernel removes all of them
+				// when the descriptor is closed
 
 				return
 			case req := <-inotify.addWatchIn:
@@ -357,6 +361,8 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 	go func() {
 		//defer cancel()
 		wg.Wait()
+		// The reader and the main goroutine are finished, so nobody uses the descriptor now
+		file.Close()
 		close(inotify.done)
 	}()
 

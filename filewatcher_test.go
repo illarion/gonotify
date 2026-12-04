@@ -158,4 +158,20 @@ func TestFileWatcher(t *testing.T) {
 
 	})
 
+	t.Run("DoneAfterCancelWithoutFiles", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		fw, err := NewFileWatcher(ctx, IN_ALL_EVENTS)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// let the reader goroutine block in the read of the descriptor
+		time.Sleep(50 * time.Millisecond)
+
+		cancel()
+		waitDone(t, "FileWatcher", fw.Done())
+	})
+
 }

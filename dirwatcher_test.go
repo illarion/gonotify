@@ -389,4 +389,32 @@ func TestDirWatcher(t *testing.T) {
 			t.Error("DirWatcher did not close")
 		}
 	})
+
+	t.Run("DoneAfterCancelWhenRootIsRemoved", func(t *testing.T) {
+		root, err := ioutil.TempDir("", "TestDirWatcherRootRemoved")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(root)
+
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		dw, err := NewDirWatcher(ctx, IN_CREATE, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// the kernel removes the only watch together with the folder
+		err = os.Remove(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// let the reader goroutine block in the read of the descriptor
+		time.Sleep(50 * time.Millisecond)
+
+		cancel()
+		waitDone(t, "DirWatcher", dw.Done())
+	})
 }

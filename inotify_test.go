@@ -66,6 +66,152 @@ func BenchmarkWatch(b *testing.B) {
 	}
 }
 
+// countInotifyFds returns the number of inotify descriptors that this process holds.
+func countInotifyFds(t *testing.T) int {
+	fds, err := ioutil.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("/proc/self/fd is not available:", err)
+	}
+
+	count := 0
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+		if err != nil {
+			// the descriptor can be closed between ReadDir and Readlink
+			continue
+		}
+
+		if target == "anon_inode:inotify" {
+			count++
+		}
+	}
+
+	return count
+}
+
+// waitFor calls check until it returns true. It fails the test after 2 seconds.
+func waitFor(t *testing.T, what string, check func() bool) {
+	deadline := time.Now().Add(2 * time.Second)
+
+	for !check() {
+		if time.Now().After(deadline) {
+			// output traces of all goroutines of the current program
+			buf := make([]byte, 1<<16)
+			n := runtime.Stack(buf, true)
+			t.Logf("=== BEGIN goroutine stack dump ===\n%s\n=== END goroutine stack dump ===\n", buf[:n])
+
+			t.Fatal("Timeout: " + what)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitDone fails the test when done is not closed within 2 seconds.
+func waitDone(t *testing.T, what string, done <-chan struct{}) {
+	waitFor(t, what+" did not close", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+// After the context is cancelled, Done() must close in each state of the watch list. At that
+// moment the inotify descriptor is closed and the goroutines of the instance are finished.
+func TestInotifyDoneAfterCancel(t *testing.T) {
+	states := []struct {
+		name  string
+		watch bool
+		// then runs after the watch is added
+		then func(i *Inotify, dir string, wd int) error
+	}{
+		{name: "NoWatch"},
+		{name: "OneWatch", watch: true},
+		{name: "WatchRemovedByWd", watch: true, then: func(i *Inotify, dir string, wd int) error {
+			return i.RmWd(wd)
+		}},
+		{name: "WatchRemovedByPath", watch: true, then: func(i *Inotify, dir string, wd int) error {
+			return i.RmWatch(dir)
+		}},
+		{name: "WatchedFolderRemoved", watch: true, then: func(i *Inotify, dir string, wd int) error {
+			return os.Remove(dir)
+		}},
+		{name: "UnreadEvents", watch: true, then: func(i *Inotify, dir string, wd int) error {
+			for x := 0; x < 10; x++ {
+				err := ioutil.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d", x)), []byte("x"), 0644)
+				if err != nil {
+					return err
+				}
+			}
+
+			return nil
+		}},
+	}
+
+	// instances of the earlier tests finish in the background
+	waitFor(t, "inotify descriptors of the earlier tests are still open", func() bool {
+		return countInotifyFds(t) == 0
+	})
+
+	for _, state := range states {
+		state := state
+
+		t.Run(state.name, func(t *testing.T) {
+			dir, err := ioutil.TempDir("", "TestInotifyDoneAfterCancel")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+
+			goroutines := runtime.NumGoroutine()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			i, err := NewInotify(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wd := 0
+			if state.watch {
+				wd, err = i.AddWatch(dir, IN_ALL_EVENTS)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if state.then != nil {
+				err = state.then(i, dir, wd)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if fds := countInotifyFds(t); fds != 1 {
+				t.Fatalf("Expected 1 inotify descriptor, but got %d", fds)
+			}
+
+			// let the reader goroutine block in the read of the descriptor
+			time.Sleep(50 * time.Millisecond)
+
+			cancel()
+			waitDone(t, "Inotify", i.Done())
+
+			if fds := countInotifyFds(t); fds != 0 {
+				t.Errorf("Expected no inotify descriptor after Done, but got %d", fds)
+			}
+
+			waitFor(t, "goroutines of the instance are still running", func() bool {
+				return runtime.NumGoroutine() <= goroutines
+			})
+		})
+	}
+}
+
 func TestInotify(t *testing.T) {
 	ctx := context.Background()
 
