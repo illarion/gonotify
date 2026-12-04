@@ -2,6 +2,7 @@ package gonotify
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1447,4 +1449,181 @@ func TestInotifyEvents(t *testing.T) {
 			t.Error("Expected an error from RmWatch")
 		}
 	})
+}
+
+// readsBeforeError is the count of reads of an inotify descriptor that work before each
+// next read fails with readError. With a negative count no read fails.
+var readsBeforeError int32 = -1
+
+var readError = errors.New("read failed")
+
+func init() {
+	readFile = func(file *os.File, buf []byte) (int, error) {
+		left := atomic.LoadInt32(&readsBeforeError)
+		if left == 0 {
+			return 0, readError
+		}
+
+		if left > 0 {
+			atomic.AddInt32(&readsBeforeError, -1)
+		}
+
+		return file.Read(buf)
+	}
+}
+
+// When the read of the inotify descriptor fails, Read returns the error after the events
+// that were read before it. The watchers deliver these events, send an event with Eof, close
+// their channel and release their inotify instance.
+//
+// A watcher that drops the events before the error fails the case AfterOneEvent only when
+// Read returns the event and the error in one call. This is the usual schedule, but not
+// each one.
+func TestReadError(t *testing.T) {
+	defer atomic.StoreInt32(&readsBeforeError, -1)
+
+	// limitReads makes each read fail after the given count of reads that work.
+	limitReads := func(t *testing.T, reads int32) {
+		// no reader goroutine of an earlier instance counts its reads now
+		waitNoInotifyFds(t)
+		atomic.StoreInt32(&readsBeforeError, reads)
+	}
+
+	expectEof := func(t *testing.T, c <-chan FileEvent) {
+		select {
+		case event, ok := <-c:
+			if !ok || !event.Eof {
+				t.Fatalf("Expected an event with Eof, but got %v (channel is open: %v)", event, ok)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Timeout: no event with Eof")
+		}
+
+		select {
+		case event, ok := <-c:
+			if ok {
+				t.Errorf("Expected a closed channel after Eof, but got %v", event)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("Timeout: the channel is not closed after Eof")
+		}
+	}
+
+	tests := []struct {
+		name string
+		// reads is the count of reads that work, 0 or 1: each subtest creates one file at most
+		reads int32
+	}{
+		{"AtTheFirstRead", 0},
+		{"AfterOneEvent", 1},
+	}
+
+	for _, test := range tests {
+		reads := test.reads
+
+		t.Run(test.name, func(t *testing.T) {
+			t.Run("Inotify", func(t *testing.T) {
+				limitReads(t, reads)
+
+				i, dir, done := newTestInotify(t)
+				defer done()
+
+				// Read must not block the test when the error does not arrive
+				timer := time.AfterFunc(3*time.Second, done)
+				defer timer.Stop()
+
+				wd, err := i.AddWatch(dir, IN_CREATE)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var expected []InotifyEvent
+				if reads > 0 {
+					writeFile(t, filepath.Join(dir, "f"))
+					expected = append(expected, childEvent(wd, dir, "f", IN_CREATE))
+				}
+
+				var events []InotifyEvent
+				for err == nil {
+					var read []InotifyEvent
+					read, err = i.Read()
+					events = append(events, read...)
+				}
+
+				if err != readError {
+					t.Errorf("Expected the error of the read, but got: %v", err)
+				}
+
+				if !reflect.DeepEqual(events, expected) {
+					t.Errorf("Expected %v before the error, but got %v", expected, events)
+				}
+
+				_, err = i.Read()
+				if err == nil || err == readError {
+					t.Errorf("Expected another error from the next Read, but got: %v", err)
+				}
+
+				// Inotify does not own its context: the caller releases the instance
+				done()
+				waitDone(t, "Inotify", i.Done())
+			})
+
+			t.Run("DirWatcher", func(t *testing.T) {
+				dir, err := ioutil.TempDir("", "TestReadError")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer os.RemoveAll(dir)
+
+				limitReads(t, reads)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				dw, err := NewDirWatcher(ctx, IN_CREATE, dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if reads > 0 {
+					file := filepath.Join(dir, "f")
+					writeFile(t, file)
+					expectEvent(t, dw.C, IN_CREATE, file)
+				}
+				expectEof(t, dw.C)
+
+				// the context is not cancelled: DirWatcher itself releases its inotify instance
+				waitDone(t, "DirWatcher", dw.Done())
+			})
+
+			t.Run("FileWatcher", func(t *testing.T) {
+				dir, err := ioutil.TempDir("", "TestReadError")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer os.RemoveAll(dir)
+
+				limitReads(t, reads)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				file := filepath.Join(dir, "f")
+
+				fw, err := NewFileWatcher(ctx, IN_CREATE, file)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if reads > 0 {
+					writeFile(t, file)
+					expectEvent(t, fw.C, IN_CREATE, file)
+				}
+				expectEof(t, fw.C)
+
+				// the context is not cancelled: FileWatcher itself releases its inotify instance
+				waitDone(t, "FileWatcher", fw.Done())
+			})
+		})
+	}
 }

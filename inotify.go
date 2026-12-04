@@ -90,6 +90,10 @@ func parseEvent(buf []byte) (header inotifyEventHeader, name string, size int, o
 	return header, name, size, true
 }
 
+// readFile reads the inotify descriptor. It is a variable so that a test can make the read fail.
+// Only an init function can set it: the reader goroutines read it without a lock
+var readFile = (*os.File).Read
+
 // Inotify is the low level wrapper around inotify_init(), inotify_add_watch() and inotify_rm_watch()
 type Inotify struct {
 	ctx        context.Context
@@ -166,7 +170,7 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 				default:
 				}
 
-				n, err = file.Read(buf)
+				n, err = readFile(file, buf)
 				if err != nil {
 
 					// the read deadline interrupts the read when the context is done
@@ -504,7 +508,10 @@ func (i *Inotify) rmWatch(pathName string, tree bool) error {
 }
 
 // Read reads portion of InotifyEvents and may fail with an error. If no events are available, it will
-// wait forever, until context is cancelled.
+// wait forever, until context is cancelled. Read can return events together with an error:
+// handle the events first. After an error of the inotify descriptor, Read returns the events
+// that Inotify already holds, then an error on each call. Cancel the context to release the
+// instance.
 func (i *Inotify) Read() ([]InotifyEvent, error) {
 	i.readMutex.Lock()
 	defer i.readMutex.Unlock()
@@ -572,7 +579,8 @@ func (i *Inotify) Read() ([]InotifyEvent, error) {
 }
 
 // ReadDeadline waits for InotifyEvents until deadline is reached, or context is cancelled. If
-// deadline is reached, it will return all events read until that point.
+// deadline is reached, it will return all events read until that point. As Read, it can return
+// events together with an error.
 func (i *Inotify) ReadDeadline(deadline time.Time) ([]InotifyEvent, error) {
 	i.readMutex.Lock()
 	defer i.readMutex.Unlock()

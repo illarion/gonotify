@@ -136,6 +136,7 @@ Replace `event.Name` with `event.Path` to keep the behavior of v3. The same appl
 * `NewFileWatcher` returns an error for an empty listed path. v3 watched the current folder for it and delivered no events.
 * `Inotify`, `DirWatcher` and `FileWatcher` deliver `IN_Q_OVERFLOW` when the kernel loses events. v3 dropped this event, so the loss was not visible.
 * `Inotify` keeps one path for each watch descriptor. When `AddWatch` returns a descriptor that already has another path, for example after a rename, `RmWatch` accepts only the new path. v3 accepted the two paths. `Inotify` does not follow a rename by itself: the events of a renamed file or folder keep the path that the last `AddWatch` for it received.
+* After an error of the inotify descriptor, `DirWatcher` and `FileWatcher` deliver the events that `Inotify.Read` returned together with the error. Then they send the event with `Eof`. When the reader of `C` has received this event, they release their inotify instance, so `Done()` closes. v3 dropped these events and kept the instance until the context was cancelled. `Inotify` itself stays open after such an error until the context is cancelled.
 * `Inotify.RmWd` and `Inotify.RmWatch` return an error for an unknown watch descriptor or path. In v3 they blocked until the context was cancelled ([#11](https://github.com/illarion/gonotify/pull/11)).
 
 ## License

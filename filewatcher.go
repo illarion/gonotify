@@ -70,7 +70,8 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 		done: make(chan struct{}),
 	}
 
-	// cancel closes the Inotify instance when NewFileWatcher returns an error
+	// cancel closes the Inotify instance when NewFileWatcher returns an error, and after an
+	// error of Read
 	ctx, cancel := context.WithCancel(ctx)
 
 	inotify, err := NewInotify(ctx)
@@ -101,11 +102,8 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 			default:
 			}
 
+			// the error is checked after the events: Read can return the two together
 			raw, err := inotify.Read()
-			if err != nil {
-				close(events)
-				return
-			}
 
 			for _, event := range raw {
 				select {
@@ -115,6 +113,11 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 					InotifyEvent: event,
 				}: //noop
 				}
+			}
+
+			if err != nil {
+				close(events)
+				return
 			}
 		}
 	}()
@@ -134,6 +137,8 @@ func NewFileWatcher(ctx context.Context, mask uint32, files ...string) (*FileWat
 					case <-ctx.Done():
 					case f.C <- FileEvent{Eof: true}:
 					}
+					// Inotify delivers no more events after an error: release the instance
+					cancel()
 					return
 				}
 

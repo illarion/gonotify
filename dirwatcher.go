@@ -97,7 +97,8 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 		done: make(chan struct{}),
 	}
 
-	// cancel closes the Inotify instance when NewDirWatcher returns an error
+	// cancel closes the Inotify instance when NewDirWatcher returns an error, and after an
+	// error of Read
 	ctx, cancel := context.WithCancel(ctx)
 
 	i, err := NewInotify(ctx)
@@ -152,11 +153,8 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 			default:
 			}
 
+			// the error is checked after the events: Read can return the two together
 			raw, err := i.Read()
-			if err != nil {
-				close(events)
-				return
-			}
 
 			select {
 			case <-ctx.Done():
@@ -214,6 +212,11 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 				}: //noop
 				}
 			}
+
+			if err != nil {
+				close(events)
+				return
+			}
 		}
 	}()
 
@@ -244,6 +247,8 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 						Eof: true,
 					}:
 					}
+					// Inotify delivers no more events after an error: release the instance
+					cancel()
 					return
 				}
 
