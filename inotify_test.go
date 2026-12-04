@@ -234,6 +234,14 @@ func maxQueuedEvents(t *testing.T) int {
 	return limit
 }
 
+// writeFile creates the file path with one byte in it.
+func writeFile(t *testing.T, path string) {
+	err := ioutil.WriteFile(path, []byte("x"), 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // openAndClose opens and closes path until a watch with IN_OPEN|IN_CLOSE_NOWRITE produced
 // count events. The two events differ: the kernel merges only equal events that follow
 // each other.

@@ -14,6 +14,13 @@ import (
 	"time"
 )
 
+// skipWithoutFdinfo skips the test when it cannot read the watches of this process.
+func skipWithoutFdinfo(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
+		t.Skip("/proc/self/fdinfo is not available:", err)
+	}
+}
+
 // kernelWatchMask returns the mask that the kernel holds for the inotify watch of this process
 // on the given directory. The watch is found in /proc/self/fdinfo by the inode of the directory.
 func kernelWatchMask(dir string) (uint32, bool, error) {
@@ -79,15 +86,13 @@ func waitKernelWatchMask(t *testing.T, dir string) uint32 {
 }
 
 // Issue #13: DirWatcher must register in the kernel only the events from fileMask and the events
-// it needs for itself (IN_CREATE, IN_DELETE_SELF), instead of IN_ALL_EVENTS.
+// it needs for itself (IN_CREATE, IN_MOVED_TO, IN_DELETE_SELF), instead of IN_ALL_EVENTS.
 func TestDirWatcherKernelMask(t *testing.T) {
-	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
-		t.Skip("/proc/self/fdinfo is not available:", err)
-	}
+	skipWithoutFdinfo(t)
 
 	// bits of the kernel mask that depend on the mask passed to inotify_add_watch
 	const maskBits = IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK
-	const expected = IN_CLOSE_WRITE | IN_CREATE | IN_DELETE_SELF
+	const expected = IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF
 
 	tests := []struct {
 		name     string
@@ -147,9 +152,7 @@ func TestDirWatcherKernelMask(t *testing.T) {
 // The removal produces IN_DELETE_SELF and IN_IGNORED, and both ask Inotify to remove the same
 // watch descriptor.
 func TestDirWatcherRemovedSubfolder(t *testing.T) {
-	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
-		t.Skip("/proc/self/fdinfo is not available:", err)
-	}
+	skipWithoutFdinfo(t)
 
 	dir, err := ioutil.TempDir("", "TestDirWatcherRemovedSubfolder")
 	if err != nil {
@@ -336,9 +339,7 @@ func TestDirWatcherUnreadableSubfolder(t *testing.T) {
 // DirWatcher follows a root that is a symbolic link to a folder. It does not follow a
 // symbolic link inside the tree: the link is a file.
 func TestDirWatcherSymbolicLinks(t *testing.T) {
-	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
-		t.Skip("/proc/self/fdinfo is not available:", err)
-	}
+	skipWithoutFdinfo(t)
 
 	dir, err := ioutil.TempDir("", "TestDirWatcherSymbolicLinks")
 	if err != nil {
@@ -445,6 +446,132 @@ func TestDirWatcherExistingTree(t *testing.T) {
 	waitDone(t, "DirWatcher", dw.Done())
 }
 
+// DirWatcher must watch each folder of a new subtree, not only its top folder. "mkdir -p"
+// creates the nested folders before DirWatcher reads the event for the first one.
+func TestDirWatcherNestedNewFolders(t *testing.T) {
+	skipWithoutFdinfo(t)
+
+	dir, err := ioutil.TempDir("", "TestDirWatcherNestedNewFolders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CLOSE_WRITE, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nested := filepath.Join(dir, "a", "b", "c")
+	err = os.MkdirAll(nested, os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, folder := range []string{filepath.Join(dir, "a"), filepath.Join(dir, "a", "b"), nested} {
+		waitKernelWatchMask(t, folder)
+	}
+
+	file := filepath.Join(nested, "f")
+	writeFile(t, file)
+	expectEvent(t, dw.C, IN_CLOSE_WRITE, file)
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
+// DirWatcher must watch a folder that is moved into the tree, with its subfolders, and it
+// sends IN_CREATE for the files that are in it.
+func TestDirWatcherFolderMovedIn(t *testing.T) {
+	dir, err := ioutil.TempDir("", "TestDirWatcherFolderMovedIn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	root := filepath.Join(dir, "root")
+	err = os.Mkdir(root, os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.MkdirAll(filepath.Join(dir, "outside", "sub"), os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(dir, "outside", "sub", "existing"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CREATE, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// the two folders are on one file system, so the rename is a move
+	moved := filepath.Join(root, "moved")
+	err = os.Rename(filepath.Join(dir, "outside"), moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectEvent(t, dw.C, IN_CREATE, filepath.Join(moved, "sub", "existing"))
+
+	// the watch of a folder is added before DirWatcher lists it, so "sub" has a watch now
+	created := filepath.Join(moved, "sub", "new")
+	writeFile(t, created)
+	expectEvent(t, dw.C, IN_CREATE, created)
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
+// After a watched folder is renamed, the events for its files must have the new path.
+func TestDirWatcherFolderRenamed(t *testing.T) {
+	dir, err := ioutil.TempDir("", "TestDirWatcherFolderRenamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	err = os.MkdirAll(filepath.Join(dir, "old", "sub"), os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(dir, "old", "sub", "existing"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CREATE, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectEvent(t, dw.C, IN_CREATE, filepath.Join(dir, "old", "sub", "existing"))
+
+	renamed := filepath.Join(dir, "new")
+	err = os.Rename(filepath.Join(dir, "old"), renamed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// DirWatcher lists the renamed folder again. After this event it knows the new paths
+	expectEvent(t, dw.C, IN_CREATE, filepath.Join(renamed, "sub", "existing"))
+
+	for _, file := range []string{filepath.Join(renamed, "f1"), filepath.Join(renamed, "sub", "f2")} {
+		writeFile(t, file)
+		expectEvent(t, dw.C, IN_CREATE, file)
+	}
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
 func TestDirWatcher(t *testing.T) {
 	ctx := context.Background()
 
@@ -528,10 +655,11 @@ func TestDirWatcher(t *testing.T) {
 			t.Errorf("Wrong event received: %v", e)
 		}
 
+		// the kernel and the walk of the new subfolder can both report f1
 		select {
-		case e := <-dw.C:
-			if !e.Eof {
-				t.Fail()
+		case second := <-dw.C:
+			if !second.Eof && second.Path != e.Path {
+				t.Errorf("Unexpected event received: %v", second)
 			}
 		default:
 		}

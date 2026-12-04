@@ -109,9 +109,10 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 	queue := make([]FileEvent, 0, 100)
 
 	// Ask the kernel only for the events from fileMask and for the events DirWatcher needs for
-	// itself: IN_CREATE to find new subfolders and IN_DELETE_SELF to drop the removed ones.
+	// itself: IN_CREATE and IN_MOVED_TO to find new subfolders, and IN_DELETE_SELF to drop the
+	// removed ones.
 	// Bits of fileMask that are not events (like IN_ONESHOT) are not passed to the kernel.
-	watchMask := fileMask&IN_ALL_EVENTS | IN_CREATE | IN_DELETE_SELF
+	watchMask := fileMask&IN_ALL_EVENTS | IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF
 
 	err = watchTree(i, watchMask, root, func(path string) {
 		//fake event for existing files
@@ -167,47 +168,35 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 			for _, event := range raw {
 
 				// Skip ignored events queued from removed watchers
-				if event.Mask&IN_IGNORED == IN_IGNORED {
+				if event.Is(IN_IGNORED) {
 					continue
 				}
 
-				// Add watch for folders created in watched folders (recursion)
-				if event.Mask&(IN_CREATE|IN_ISDIR) == IN_CREATE|IN_ISDIR {
-
-					// After the watch for subfolder is added, it may be already late to detect files
-					// created there right after subfolder creation, so we should generate such events
-					// ourselves:
-					filepath.Walk(event.Path, func(path string, f os.FileInfo, err error) error {
-						if err != nil {
-							return nil
+				// A folder is created in a watched folder, or moved into it: watch its tree and
+				// send IN_CREATE for the files that are already in it. A rename of a watched
+				// folder arrives here too, as IN_MOVED_TO: the kernel returns the watches that
+				// the tree already has, and Inotify stores the new paths for them.
+				if event.Is(IN_ISDIR) && event.IsAny(IN_CREATE, IN_MOVED_TO) {
+					// Each error is ignored. The folder can be removed again at any moment. At
+					// the limit of watches the folder gets no watch
+					watchTree(i, watchMask, event.Path, func(path string) {
+						select {
+						case <-ctx.Done():
+						case events <- createEvent(path):
 						}
-
-						if !f.IsDir() {
-							// fake event, but there can be duplicates of this event provided by real watcher
-							select {
-							case <-ctx.Done():
-								return nil
-							case events <- createEvent(path): //noop
-							}
-						}
-
-						return nil
 					})
-
-					// Wait for further files to be added
-					i.AddWatch(event.Path, watchMask)
 
 					continue
 				}
 
 				// Remove watch for deleted folders
-				if event.Mask&IN_DELETE_SELF == IN_DELETE_SELF {
+				if event.Is(IN_DELETE_SELF) {
 					i.RmWd(event.Wd)
 					continue
 				}
 
 				// Skip sub-folder events
-				if event.Mask&IN_ISDIR == IN_ISDIR {
+				if event.Is(IN_ISDIR) {
 					continue
 				}
 

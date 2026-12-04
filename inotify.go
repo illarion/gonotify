@@ -323,6 +323,9 @@ func NewInotify(ctx context.Context) (*Inotify, error) {
 			case req := <-inotify.addWatchIn:
 				wd, err := syscall.InotifyAddWatch(fd, req.pathName, req.mask)
 				if err == nil {
+					// The kernel returns the same wd for a file or a folder that already has
+					// a watch. So after a rename, paths[wd] holds the new path, and watches
+					// has the new and the old path
 					watches[req.pathName] = wd
 					paths[wd] = req.pathName
 				}
