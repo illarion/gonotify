@@ -92,11 +92,11 @@ Use `Path` to open or compare the file, and `EntryName` when you need only the n
 
 The three primitives do not deliver the same events:
 
-* `Inotify` delivers each event that the kernel sends for the masks passed to `AddWatch`, directory events included. One event is not delivered: `Inotify` consumes `IN_IGNORED` and removes that watch from its list.
+* `Inotify` delivers each event that the kernel sends for the masks passed to `AddWatch`, directory events included. Two kinds of events are not delivered: `Inotify` consumes `IN_IGNORED` and removes that watch from its list, and it drops the events of a watch that is already removed.
 * `DirWatcher` delivers file events from the root folder and from all subfolders, for the events in `fileMask`. It drops the events that have `IN_ISDIR`, and it consumes `IN_DELETE_SELF`: it uses these events to add and remove its own watches. At start it sends an `IN_CREATE` event for each file that already exists. It does the same for the files in a new subfolder, and in a folder that is moved into the tree or renamed inside it. So such a file can produce more than one `IN_CREATE` event. These generated events carry no watch descriptor (`Wd` is 0), and `fileMask` applies to them too.
 * `FileWatcher` watches the parent directory of each listed file with `mask`. It delivers only the events of the listed files. `Path` is the listed path of the file in its clean form, see `filepath.Clean`.
 
-All three primitives deliver `IN_Q_OVERFLOW`. The kernel sends this event when the queue of the inotify instance is full, which means that events are lost. The event belongs to no watch: `Wd` is -1, and `Path` and `EntryName` are empty. `DirWatcher` and `FileWatcher` deliver it for each mask. After this event, read the state of the files again. `DirWatcher` can have no watch on a subfolder that was created during the loss; create a new `DirWatcher` to watch it.
+All three primitives deliver `IN_Q_OVERFLOW`. The kernel sends this event when the queue of the inotify instance is full, which means that events are lost. The event belongs to no watch: `Wd` is -1, and `Path` and `EntryName` are empty. `DirWatcher` and `FileWatcher` deliver it for each mask. After this event, read the state of the files again. The watches of `DirWatcher` can then differ from the tree, when a subfolder was created, moved or renamed during the loss; create a new `DirWatcher` to watch the tree again.
 
 `DirWatcher` has these limits:
 
@@ -104,6 +104,7 @@ All three primitives deliver `IN_Q_OVERFLOW`. The kernel sends this event when t
 * After a subfolder is renamed, `DirWatcher` replaces the watches of that subfolder. An event for a file in that subfolder is lost or carries the old path when it occurs before `DirWatcher` has added the new watches. A folder that is moved again in this interval can stay without a watch.
 * `DirWatcher` does not follow a rename of the root folder. The events keep the path that `NewDirWatcher` received.
 * The kernel sends one event for each watch that `DirWatcher` removes. So the queue can overflow when a folder with more subfolders than `/proc/sys/fs/inotify/max_queued_events` is moved or renamed.
+* With `IN_OPEN`, `IN_ACCESS` or `IN_CLOSE_NOWRITE` in `fileMask`, the kernel also sends events for each folder that `DirWatcher` lists. `DirWatcher` drops these events, but they fill the queue. In a test with `IN_OPEN|IN_ACCESS|IN_CLOSE` and 6000 folders, the default queue of 16384 events overflowed at the start.
 
 ### Migration from v3 to v4
 
@@ -136,6 +137,8 @@ Replace `event.Name` with `event.Path` to keep the behavior of v3. The same appl
 * `NewFileWatcher` returns an error for an empty listed path. v3 watched the current folder for it and delivered no events.
 * `Inotify`, `DirWatcher` and `FileWatcher` deliver `IN_Q_OVERFLOW` when the kernel loses events. v3 dropped this event, so the loss was not visible.
 * `Inotify` keeps one path for each watch descriptor. When `AddWatch` returns a descriptor that already has another path, for example after a rename, `RmWatch` accepts only the new path. v3 accepted the two paths. `Inotify` does not follow a rename by itself: the events of a renamed file or folder keep the path that the last `AddWatch` for it received.
+* `Inotify.Done()` closes after the context is cancelled, also when the instance has no watch. In v3 it stayed open in that case.
+* `Inotify` closes its inotify descriptor before `Done()` closes. v3 left the descriptor to the garbage collector.
 * After an error of the inotify descriptor, `DirWatcher` and `FileWatcher` deliver the events that `Inotify.Read` returned together with the error. Then they send the event with `Eof`. When the reader of `C` has received this event, they release their inotify instance, so `Done()` closes. v3 dropped these events and kept the instance until the context was cancelled. `Inotify` itself stays open after such an error until the context is cancelled.
 * `Inotify.RmWd` and `Inotify.RmWatch` return an error for an unknown watch descriptor or path. In v3 they blocked until the context was cancelled ([#11](https://github.com/illarion/gonotify/pull/11)).
 
