@@ -353,6 +353,52 @@ func TestDirWatcherUnreadableSubfolder(t *testing.T) {
 	waitDone(t, "DirWatcher", dw.Done())
 }
 
+// The process can list a subfolder with the read permission only, but it cannot search it.
+// DirWatcher sends IN_CREATE for the files of this subfolder, and it skips the folders below.
+func TestDirWatcherSubfolderWithoutSearchPermission(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("The superuser can search each folder")
+	}
+
+	dir := t.TempDir()
+
+	listed := filepath.Join(dir, "listed")
+	err := os.MkdirAll(filepath.Join(listed, "sub"), os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// "f" is before "sub" in the listing of the subfolder
+	file := filepath.Join(listed, "f")
+	writeFile(t, file)
+	writeFile(t, filepath.Join(listed, "sub", "skipped"))
+
+	err = os.Chmod(listed, 0444)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the removal of the temporary folder needs the search permission
+	defer os.Chmod(listed, os.ModePerm)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CREATE, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expectEvent(t, dw.C, IN_CREATE, file)
+
+	// The event of a new file is the next one: so there is no event for the file in "sub"
+	last := filepath.Join(dir, "last")
+	writeFile(t, last)
+	expectEvent(t, dw.C, IN_CREATE, last)
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
 // DirWatcher follows a root that is a symbolic link to a folder. It does not follow a
 // symbolic link inside the tree: the link is a file.
 func TestDirWatcherSymbolicLinks(t *testing.T) {

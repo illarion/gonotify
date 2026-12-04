@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 )
 
@@ -16,28 +15,12 @@ type DirWatcher struct {
 	done chan struct{}
 }
 
-// readDirNames returns the sorted names of the entries of the folder dir
-func readDirNames(dir string) ([]string, error) {
-	f, err := os.Open(dir)
-	if err != nil {
-		return nil, err
-	}
-
-	names, err := f.Readdirnames(-1)
-	f.Close()
-	if err != nil {
-		return nil, err
-	}
-
-	sort.Strings(names)
-
-	return names, nil
-}
-
 // watchTree adds a watch for the folder dir and for each folder below it, and calls found for
 // each file below it. A folder is listed after its watch is added: so for each file of the
 // folder, found is called or the kernel sends an event, or both.
-// An entry that the process cannot read, or that is removed in the meantime, is skipped.
+// A folder that the process cannot list, or that is removed in the meantime, is skipped. In a
+// folder that the process can list but not search, found is called for the files, and the
+// subfolders are skipped. found can also be called for a file that is removed in the meantime.
 // Each other error stops the walk
 func watchTree(i *Inotify, mask uint32, dir string, found func(path string)) error {
 	_, err := i.AddWatch(dir, mask)
@@ -45,20 +28,17 @@ func watchTree(i *Inotify, mask uint32, dir string, found func(path string)) err
 		return err
 	}
 
-	names, err := readDirNames(dir)
+	// the entries are sorted by name
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 
-	for _, name := range names {
-		path := filepath.Join(dir, name)
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
 
-		info, err := os.Lstat(path)
-		if err != nil {
-			continue
-		}
-
-		if !info.IsDir() {
+		// a symbolic link to a folder is not a folder here
+		if !entry.IsDir() {
 			found(path)
 			continue
 		}
