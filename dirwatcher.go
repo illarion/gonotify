@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 )
 
@@ -15,16 +16,93 @@ type DirWatcher struct {
 	done chan struct{}
 }
 
+// readDirNames returns the sorted names of the entries of the folder dir
+func readDirNames(dir string) ([]string, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	names, err := f.Readdirnames(-1)
+	f.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	sort.Strings(names)
+
+	return names, nil
+}
+
+// watchTree adds a watch for the folder dir and for each folder below it, and calls found for
+// each file below it. A folder is listed after its watch is added: so for each file of the
+// folder, found is called or the kernel sends an event, or both.
+// An entry that the process cannot read, or that is removed in the meantime, is skipped.
+// Each other error stops the walk
+func watchTree(i *Inotify, mask uint32, dir string, found func(path string)) error {
+	_, err := i.AddWatch(dir, mask)
+	if err != nil {
+		return err
+	}
+
+	names, err := readDirNames(dir)
+	if err != nil {
+		return err
+	}
+
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+
+		info, err := os.Lstat(path)
+		if err != nil {
+			continue
+		}
+
+		if !info.IsDir() {
+			found(path)
+			continue
+		}
+
+		err = watchTree(i, mask, path, found)
+		if err != nil && !os.IsPermission(err) && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// createEvent returns the IN_CREATE event that DirWatcher generates for a file that it found
+// in a folder
+func createEvent(path string) FileEvent {
+	return FileEvent{
+		InotifyEvent: InotifyEvent{
+			EntryName: filepath.Base(path),
+			Path:      path,
+			Mask:      IN_CREATE,
+		},
+	}
+}
+
 // NewDirWatcher creates DirWatcher recursively waiting for events in the given root folder and
-// emitting FileEvents in channel C, that correspond to fileMask. Folder events are ignored (having IN_ISDIR set to 1)
+// emitting FileEvents in channel C, that correspond to fileMask. Folder events are ignored (having IN_ISDIR set to 1).
+// It returns an error when it cannot watch or list the root folder. A subfolder that it cannot
+// read is skipped. Each other error for a subfolder is returned, for example when the limit of
+// watches is reached.
+// A root that is a symbolic link to a folder is followed, and the paths of the events go
+// through the link. A symbolic link inside the tree is not followed: it is a file
 func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatcher, error) {
 	dw := &DirWatcher{
 		C:    make(chan FileEvent),
 		done: make(chan struct{}),
 	}
 
+	// cancel closes the Inotify instance when NewDirWatcher returns an error
+	ctx, cancel := context.WithCancel(ctx)
+
 	i, err := NewInotify(ctx)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 
@@ -35,30 +113,14 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 	// Bits of fileMask that are not events (like IN_ONESHOT) are not passed to the kernel.
 	watchMask := fileMask&IN_ALL_EVENTS | IN_CREATE | IN_DELETE_SELF
 
-	err = filepath.Walk(root, func(path string, f os.FileInfo, err error) error {
-
-		if err != nil {
-			return nil
-		}
-
-		if !f.IsDir() {
-
-			//fake event for existing files
-			queue = append(queue, FileEvent{
-				InotifyEvent: InotifyEvent{
-					EntryName: f.Name(),
-					Path:      path,
-					Mask:      IN_CREATE,
-				},
-			})
-
-			return nil
-		}
-		_, err = i.AddWatch(path, watchMask)
-		return err
+	err = watchTree(i, watchMask, root, func(path string) {
+		//fake event for existing files
+		queue = append(queue, createEvent(path))
 	})
 
 	if err != nil {
+		cancel()
+		<-i.Done()
 		return nil, err
 	}
 
@@ -125,13 +187,7 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 							select {
 							case <-ctx.Done():
 								return nil
-							case events <- FileEvent{
-								InotifyEvent: InotifyEvent{
-									EntryName: f.Name(),
-									Path:      path,
-									Mask:      IN_CREATE,
-								},
-							}: //noop
+							case events <- createEvent(path): //noop
 							}
 						}
 
@@ -214,6 +270,8 @@ func NewDirWatcher(ctx context.Context, fileMask uint32, root string) (*DirWatch
 	go func() {
 		wg.Wait()
 		<-i.Done()
+		// The context is done here. This call only releases the derived context on each path
+		cancel()
 		close(dw.done)
 	}()
 

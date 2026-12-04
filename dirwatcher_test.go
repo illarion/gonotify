@@ -212,6 +212,239 @@ func TestDirWatcherRemovedSubfolder(t *testing.T) {
 	}
 }
 
+// expectEvent fails the test when the next event of the watcher is not the expected one.
+// The watch descriptor is not compared.
+func expectEvent(t *testing.T, c <-chan FileEvent, mask uint32, path string) {
+	select {
+	case e := <-c:
+		expected := InotifyEvent{EntryName: filepath.Base(path), Path: path, Mask: mask}
+		e.Wd = 0
+		if e.InotifyEvent != expected {
+			t.Errorf("Expected %v, but got %v", expected, e.InotifyEvent)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("No %s event for %s", InMaskToString(mask), path)
+	}
+}
+
+// NewDirWatcher must return an error when it cannot watch the root folder, and it must not
+// leave an inotify instance behind.
+func TestNewDirWatcherError(t *testing.T) {
+	dir, err := ioutil.TempDir("", "TestNewDirWatcherError")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	file := filepath.Join(dir, "file")
+	err = ioutil.WriteFile(file, []byte("x"), 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	closed := filepath.Join(dir, "closed")
+	err = os.Mkdir(closed, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		root string
+		// isExpected reports if the error is the expected one
+		isExpected       func(err error) bool
+		skipForSuperuser bool
+	}{
+		{name: "MissingRoot", root: filepath.Join(dir, "missing"), isExpected: os.IsNotExist},
+		{name: "RootIsFile", root: file, isExpected: func(err error) bool {
+			return strings.Contains(err.Error(), syscall.ENOTDIR.Error())
+		}},
+		{name: "UnreadableRoot", root: closed, isExpected: os.IsPermission, skipForSuperuser: true},
+	}
+
+	waitNoInotifyFds(t)
+
+	for _, test := range tests {
+		test := test
+
+		t.Run(test.name, func(t *testing.T) {
+			if test.skipForSuperuser && os.Getuid() == 0 {
+				t.Skip("The superuser can read each folder")
+			}
+
+			// the context is not cancelled: NewDirWatcher itself must close the instance
+			dw, err := NewDirWatcher(context.Background(), IN_CREATE, test.root)
+			if err == nil {
+				t.Fatalf("Expected an error, but got DirWatcher %v", dw)
+			}
+
+			if !test.isExpected(err) {
+				t.Errorf("Unexpected error: %v", err)
+			}
+
+			if fds := countInotifyFds(t); fds != 0 {
+				t.Errorf("Expected no inotify descriptor after the error, but got %d", fds)
+			}
+		})
+	}
+}
+
+// DirWatcher skips a subfolder that the process cannot read, and it watches the other ones.
+func TestDirWatcherUnreadableSubfolder(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("The superuser can read each folder")
+	}
+
+	dir, err := ioutil.TempDir("", "TestDirWatcherUnreadableSubfolder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// "a-closed" is before "b-open" in the listing of the root folder
+	err = os.Mkdir(filepath.Join(dir, "a-closed"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	open := filepath.Join(dir, "b-open")
+	err = os.Mkdir(open, os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CLOSE_WRITE, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	file := filepath.Join(open, "f")
+	err = ioutil.WriteFile(file, []byte("x"), 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expectEvent(t, dw.C, IN_CLOSE_WRITE, file)
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
+// DirWatcher follows a root that is a symbolic link to a folder. It does not follow a
+// symbolic link inside the tree: the link is a file.
+func TestDirWatcherSymbolicLinks(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
+		t.Skip("/proc/self/fdinfo is not available:", err)
+	}
+
+	dir, err := ioutil.TempDir("", "TestDirWatcherSymbolicLinks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// root -> real, real/link -> other
+	real := filepath.Join(dir, "real")
+	other := filepath.Join(dir, "other")
+	root := filepath.Join(dir, "root")
+
+	for _, folder := range []string{real, other} {
+		err = os.Mkdir(folder, os.ModePerm)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err = os.Symlink(real, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Symlink(other, filepath.Join(real, "link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CREATE, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// the link inside the tree is a file that exists at start
+	expectEvent(t, dw.C, IN_CREATE, filepath.Join(root, "link"))
+
+	if _, found, err := kernelWatchMask(other); err != nil || found {
+		t.Errorf("Expected no watch on the target of the link inside the tree (found: %v, error: %v)", found, err)
+	}
+
+	err = ioutil.WriteFile(filepath.Join(real, "f"), []byte("x"), 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectEvent(t, dw.C, IN_CREATE, filepath.Join(root, "f"))
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
+// At start DirWatcher sends IN_CREATE for each file that exists in the tree, and it watches
+// each folder of the tree.
+func TestDirWatcherExistingTree(t *testing.T) {
+	dir, err := ioutil.TempDir("", "TestDirWatcherExistingTree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	nested := filepath.Join(dir, "a", "b")
+	err = os.MkdirAll(nested, os.ModePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// in the order in which DirWatcher lists the tree
+	existing := []string{
+		filepath.Join(dir, "a", "b", "f1"),
+		filepath.Join(dir, "a", "f2"),
+		filepath.Join(dir, "f3"),
+	}
+
+	for _, file := range existing {
+		err = ioutil.WriteFile(file, []byte("x"), 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dw, err := NewDirWatcher(ctx, IN_CREATE, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, file := range existing {
+		expectEvent(t, dw.C, IN_CREATE, file)
+	}
+
+	created := filepath.Join(nested, "new")
+	err = ioutil.WriteFile(created, []byte("x"), 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectEvent(t, dw.C, IN_CREATE, created)
+
+	cancel()
+	waitDone(t, "DirWatcher", dw.Done())
+}
+
 func TestDirWatcher(t *testing.T) {
 	ctx := context.Background()
 

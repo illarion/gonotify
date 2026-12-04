@@ -90,6 +90,14 @@ func countInotifyFds(t *testing.T) int {
 	return count
 }
 
+// waitNoInotifyFds waits until this process holds no inotify descriptor: the instances of the
+// earlier tests finish in the background.
+func waitNoInotifyFds(t *testing.T) {
+	waitFor(t, "inotify descriptors of the earlier tests are still open", func() bool {
+		return countInotifyFds(t) == 0
+	})
+}
+
 // waitFor calls check until it returns true. It fails the test after 2 seconds.
 func waitFor(t *testing.T, what string, check func() bool) {
 	deadline := time.Now().Add(2 * time.Second)
@@ -152,10 +160,7 @@ func TestInotifyDoneAfterCancel(t *testing.T) {
 		}},
 	}
 
-	// instances of the earlier tests finish in the background
-	waitFor(t, "inotify descriptors of the earlier tests are still open", func() bool {
-		return countInotifyFds(t) == 0
-	})
+	waitNoInotifyFds(t)
 
 	for _, state := range states {
 		state := state

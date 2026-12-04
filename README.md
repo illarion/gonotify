@@ -120,6 +120,7 @@ Replace `event.Name` with `event.Path` to keep the behavior of v3. The same appl
 
 * `DirWatcher` registers in the kernel only the events from `fileMask`, plus `IN_CREATE` and `IN_DELETE_SELF`, which it needs for itself. v3 registered `IN_ALL_EVENTS` and dropped the unwanted events in the process, which cost CPU on a busy directory. The events on `DirWatcher.C` are the same as in v3 ([#13](https://github.com/illarion/gonotify/issues/13)).
 * `DirWatcher` continues to deliver events after a watched subfolder is removed. In v3 it stopped ([#14](https://github.com/illarion/gonotify/issues/14)).
+* `NewDirWatcher` returns an error when the root folder is missing, is not a folder, or is not readable. v3 returned a `DirWatcher` that had no watch. A subfolder that is not readable is skipped, as in v3. A root that is a symbolic link to a folder is watched through the link; v3 added no watch for it.
 * `Inotify`, `DirWatcher` and `FileWatcher` deliver `IN_Q_OVERFLOW` when the kernel loses events. v3 dropped this event, so the loss was not visible.
 * `Inotify.RmWd` and `Inotify.RmWatch` return an error for an unknown watch descriptor or path. In v3 they blocked until the context was cancelled ([#11](https://github.com/illarion/gonotify/pull/11)).
 
